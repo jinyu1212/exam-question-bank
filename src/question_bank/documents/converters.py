@@ -140,6 +140,9 @@ class ChainedDocxConverter:
                     if not converter.convert(source, candidate):
                         failures.append(f"{name}: returned False")
                         continue
+                    with candidate.open("rb") as pdf_file:
+                        if pdf_file.read(5) != b"%PDF-":
+                            raise ValueError("candidate does not start with %PDF-")
                     with fitz.open(candidate) as document:
                         _ = document.page_count
                     os.replace(candidate, destination)

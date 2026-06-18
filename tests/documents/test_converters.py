@@ -37,6 +37,10 @@ class FakeConverter:
         if self.action == "truncated":
             destination.write_bytes(b"%PDF-1.7\n")
             return True
+        if self.action == "prefixed_pdf":
+            write_pdf(destination)
+            destination.write_bytes(b"JUNK\n" + destination.read_bytes())
+            return True
         if self.action == "raise":
             raise RuntimeError("converter crashed")
         return False
@@ -57,6 +61,20 @@ def test_chained_converter_rejects_truncated_pdf_and_uses_fallback(
         assert document.page_count == 1
     assert primary.calls[0][1] != destination
     assert fallback.calls[0][1] != destination
+
+
+def test_chained_converter_rejects_structurally_valid_pdf_with_wrong_header(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "questions.docx"
+    destination = tmp_path / "questions.pdf"
+
+    result = ChainedDocxConverter(
+        FakeConverter("prefixed_pdf"), FakeConverter("pdf")
+    ).convert(source, destination)
+
+    assert result == "fallback"
+    assert destination.read_bytes()[:5] == b"%PDF-"
 
 
 def test_chained_converter_continues_after_adapter_exception(tmp_path: Path) -> None:
