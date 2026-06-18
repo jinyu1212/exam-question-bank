@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "question-bank-desktop"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "PySide6>=6.8,<7",
+  "PyMuPDF>=1.25,<2",
+  "pydantic>=2.10,<3",
+  "platformdirs>=4.3,<5",
+  "pywin32>=308; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3,<9", "pytest-qt>=4.4,<5"]
+
+[project.scripts]
+question-bank = "question_bank.app:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/question_bank"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+testpaths = ["tests"]
