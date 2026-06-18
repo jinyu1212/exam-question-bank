@@ -16,3 +16,17 @@ def two_page_question_pdf(tmp_path_factory: pytest.TempPathFactory) -> Path:
     document.save(path)
     document.close()
     return path
+
+
+@pytest.fixture(scope="session")
+def multiline_question_pdf(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    path = tmp_path_factory.mktemp("pdfs") / "multiline-questions.pdf"
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_textbox(
+        fitz.Rect(72, 72, 300, 180),
+        "1. Question one\ncontinued body\n2. Question two",
+    )
+    document.save(path)
+    document.close()
+    return path
