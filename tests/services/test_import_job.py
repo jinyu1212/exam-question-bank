@@ -267,13 +267,18 @@ def test_docx_converter_false_is_failure_even_if_it_leaves_a_pdf(
     assert database.get_document_processing(document_id)[0] is ProcessingStatus.FAILED
 
 
-def test_job_lock_timeout_is_recorded_as_failed(
+def test_job_lock_timeout_does_not_change_complete_document(
     app: tuple[Database, AppPaths],
     sample_numbered_pdf: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     database, paths = app
     from filelock import Timeout
+
+    completed = ImportJobService.default(database, paths).run(
+        sample_numbered_pdf, DocumentRole.QUESTION
+    )
+    original_questions = database.list_questions(completed.document_id)
 
     class TimeoutLock:
         def __init__(self, *args: object, **kwargs: object) -> None:
@@ -289,14 +294,16 @@ def test_job_lock_timeout_is_recorded_as_failed(
             sample_numbered_pdf, DocumentRole.QUESTION
         )
 
-    document_id = database.find_document_id_by_hash(_sha256(sample_numbered_pdf))
-    assert document_id is not None
-    status, _, error = database.get_document_processing(document_id)
-    assert status is ProcessingStatus.FAILED
-    assert error is not None and "处理锁超时" in error
+    status, normalized_path, error = database.get_document_processing(
+        completed.document_id
+    )
+    assert status is ProcessingStatus.COMPLETE
+    assert normalized_path is not None
+    assert error is None
+    assert database.list_questions(completed.document_id) == original_questions
 
 
-def test_job_lock_io_failure_is_wrapped_and_recorded(
+def test_job_lock_io_failure_is_wrapped_without_changing_pending_status(
     app: tuple[Database, AppPaths],
     sample_numbered_pdf: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -321,8 +328,8 @@ def test_job_lock_io_failure_is_wrapped_and_recorded(
     document_id = database.find_document_id_by_hash(_sha256(sample_numbered_pdf))
     assert document_id is not None
     status, _, error = database.get_document_processing(document_id)
-    assert status is ProcessingStatus.FAILED
-    assert error is not None and "处理锁失败" in error
+    assert status is ProcessingStatus.PENDING
+    assert error is None
 
 
 def test_failed_status_update_keeps_original_exception_as_primary(
