@@ -7,7 +7,8 @@ from question_bank.domain import QuestionDraft, TextBlock
 
 _CHINESE_NUMBER = "一二三四五六七八九十百千万"
 PREFIX = re.compile(
-    rf"^\s*(?P<number>(?:[{_CHINESE_NUMBER}]+[、.．])?\d+[.、．](?:[（(]\d+[）)])?)"
+    rf"^\s*(?P<number>(?:[{_CHINESE_NUMBER}]+[、.．]\s*)?\d+"
+    rf"(?:[.、．](?:[（(]\d+[）)])?|[（(]\d+[）)]))"
 )
 
 
@@ -15,7 +16,7 @@ def normalize_number(number: str) -> str:
     normalized = unicodedata.normalize("NFKC", number).strip()
     normalized = re.sub(r"[.、]+$", "", normalized)
     normalized = re.sub(
-        rf"^([{_CHINESE_NUMBER}]+)[、.]+(?=\d)", r"\1/", normalized
+        rf"^([{_CHINESE_NUMBER}]+)[、.]+\s*(?=\d)", r"\1/", normalized
     )
     normalized = re.sub(r"[.、]*\((\d+)\)$", r"/\1", normalized)
     return normalized

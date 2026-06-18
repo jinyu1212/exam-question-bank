@@ -34,3 +34,26 @@ def test_split_questions_keeps_continuation_across_pages() -> None:
     assert questions[1].normalized_number == "2"
     assert (questions[1].start_page, questions[1].end_page) == (2, 2)
     assert questions[1].text == "2. 求导数"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_number"),
+    [
+        ("1（2） 计算极限", "1/2"),
+        ("一、 3． 求导数", "一/3"),
+    ],
+)
+def test_split_questions_accepts_optional_dot_and_chinese_prefix_spacing(
+    text: str, expected_number: str
+) -> None:
+    questions = split_questions([TextBlock(1, 10, 10, 100, 20, text)])
+
+    assert len(questions) == 1
+    assert questions[0].normalized_number == expected_number
+
+
+@pytest.mark.parametrize("text", ["2024 年试题说明", "1 计算极限"])
+def test_split_questions_ignores_leading_numbers_without_complete_structure(
+    text: str,
+) -> None:
+    assert split_questions([TextBlock(1, 10, 10, 100, 20, text)]) == []
