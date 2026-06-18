@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 import fitz
 
@@ -181,9 +181,15 @@ def _word_com_worker(source: str, destination: str, pid_queue: Any) -> None:
 
 
 class WordComConverter:
-    def __init__(self, timeout: float = 120, process_context: Any = None) -> None:
+    def __init__(
+        self,
+        timeout: float = 120,
+        process_context: Any = None,
+        list_word_pids: Callable[[], set[int]] | None = None,
+    ) -> None:
         self.timeout = timeout
         self.process_context = process_context or multiprocessing.get_context("spawn")
+        self._list_word_pids = list_word_pids or _word_process_ids
 
     def convert(self, source: Path, destination: Path) -> bool:
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -194,7 +200,9 @@ class WordComConverter:
         cleanup_error = None
         timed_out = False
         conversion_succeeded = False
+        preexisting_word_pids: set[int] = set()
         try:
+            preexisting_word_pids = self._list_word_pids()
             process = self.process_context.Process(
                 target=_word_com_worker,
                 args=(str(source), str(destination), pid_queue),
@@ -240,6 +248,20 @@ class WordComConverter:
                     forced_word_cleanup = self._ensure_word_pid_stopped(word_pid)
                 except ProcessCleanupError as error:
                     pending_cleanup_error = pending_cleanup_error or error
+            elif process is not None and (timed_out or not conversion_succeeded):
+                try:
+                    new_word_pids = self._list_word_pids() - preexisting_word_pids
+                except Exception as error:
+                    pending_cleanup_error = pending_cleanup_error or ProcessCleanupError(
+                        "Could not enumerate Word processes after worker failure: "
+                        f"{type(error).__name__}: {error}"
+                    )
+                else:
+                    for new_word_pid in sorted(new_word_pids):
+                        try:
+                            self._ensure_word_pid_stopped(new_word_pid)
+                        except ProcessCleanupError as error:
+                            pending_cleanup_error = pending_cleanup_error or error
 
             if process is not None:
                 try:

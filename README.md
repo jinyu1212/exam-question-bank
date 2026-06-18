@@ -31,6 +31,8 @@ question-bank
 
 以上步骤可在全新 Python 3.12 环境中复现 PDF 导入路径；复现 DOCX 转换还需满足上述 Word 或 LibreOffice 先决条件。
 
+真实 Microsoft Word 路径已在 Windows 环境完成端到端集成验证，覆盖 DOCX 转换、PDF 文本提取、题号拆分和 SQLite 持久化。LibreOffice 的同链路集成测试会在安装并可从 PATH 调用 `soffice` 的发布环境中运行。
+
 ## 当前里程碑
 
 - 导入 PDF 和 DOCX，并按文件内容去重。

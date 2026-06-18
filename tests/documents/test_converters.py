@@ -527,6 +527,124 @@ def test_word_converter_reports_cleanup_failure_when_process_survives_kill(
     assert events == ["close"]
 
 
+def test_word_converter_cleans_only_new_word_pid_when_worker_never_reports_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[object] = []
+    word_pid_snapshots = iter([{10}, {10, 20}])
+    pid_states = iter([True] * 101 + [False])
+
+    class FakeQueue:
+        def get_nowait(self) -> int:
+            raise queue.Empty
+
+        def close(self) -> None:
+            pass
+
+        def join_thread(self) -> None:
+            pass
+
+    class FakeProcess:
+        exitcode = None
+        pid = 9876
+        alive = True
+
+        def start(self) -> None:
+            pass
+
+        def join(self, timeout: float | None = None) -> None:
+            pass
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+        def terminate(self) -> None:
+            self.alive = False
+
+        def kill(self) -> None:
+            self.alive = False
+
+        def close(self) -> None:
+            pass
+
+    class FakeContext:
+        def Queue(self) -> FakeQueue:
+            return FakeQueue()
+
+        def Process(self, **kwargs: object) -> FakeProcess:
+            return FakeProcess()
+
+    monkeypatch.setattr(converters, "_windows_pid_exists", lambda pid: next(pid_states))
+    monkeypatch.setattr(converters.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        converters,
+        "_run_windows_taskkill",
+        lambda pid, label: events.append((pid, label)),
+    )
+
+    result = WordComConverter(
+        timeout=0.01,
+        process_context=FakeContext(),
+        list_word_pids=lambda: next(word_pid_snapshots),
+    ).convert(tmp_path / "input.docx", tmp_path / "output.pdf")
+
+    assert result is False
+    assert events == [(20, "Word cleanup")]
+
+
+def test_word_converter_raises_if_unreported_new_word_pid_cannot_be_reaped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    word_pid_snapshots = iter([{10}, {10, 20}])
+
+    class FakeQueue:
+        def get_nowait(self) -> int:
+            raise queue.Empty
+
+        def close(self) -> None:
+            pass
+
+        def join_thread(self) -> None:
+            pass
+
+    class FakeProcess:
+        exitcode = 1
+        pid = 9876
+
+        def start(self) -> None:
+            pass
+
+        def join(self, timeout: float | None = None) -> None:
+            pass
+
+        def is_alive(self) -> bool:
+            return False
+
+        def close(self) -> None:
+            pass
+
+    class FakeContext:
+        def Queue(self) -> FakeQueue:
+            return FakeQueue()
+
+        def Process(self, **kwargs: object) -> FakeProcess:
+            return FakeProcess()
+
+    monkeypatch.setattr(converters, "_windows_pid_exists", lambda pid: True)
+    monkeypatch.setattr(converters.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        converters,
+        "_run_windows_taskkill",
+        lambda pid, label: f"{label} taskkill returned 1 for PID {pid}",
+    )
+
+    with pytest.raises(ProcessCleanupError, match="PID 20 still exists"):
+        WordComConverter(
+            process_context=FakeContext(),
+            list_word_pids=lambda: next(word_pid_snapshots),
+        ).convert(tmp_path / "input.docx", tmp_path / "output.pdf")
+
+
 def test_word_worker_initializes_com_and_always_cleans_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

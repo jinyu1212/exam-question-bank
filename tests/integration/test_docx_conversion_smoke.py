@@ -1,54 +1,52 @@
+import base64
+from io import BytesIO
 import shutil
 import sys
-import zipfile
 from pathlib import Path
 
 import fitz
 import pytest
+from docx import Document
+from docx.oxml import OxmlElement
+from docx.shared import Inches
 
-from question_bank.documents.converters import LibreOfficeConverter, WordComConverter
-
-
-CONTENT_TYPES = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
-</Types>
-"""
-
-PACKAGE_RELS = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
-</Relationships>
-"""
-
-DOCUMENT_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:body>
-    <w:p><w:r><w:t>DOCX conversion smoke test</w:t></w:r></w:p>
-    <w:tbl>
-      <w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr>
-      <w:tblGrid><w:gridCol w:w="4320"/><w:gridCol w:w="4320"/></w:tblGrid>
-      <w:tr>
-        <w:tc><w:p><w:r><w:t>Left cell</w:t></w:r></w:p></w:tc>
-        <w:tc><w:p><w:r><w:t>Right cell</w:t></w:r></w:p></w:tc>
-      </w:tr>
-    </w:tbl>
-    <w:sectPr>
-      <w:pgSz w:w="12240" w:h="15840"/>
-      <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
-    </w:sectPr>
-  </w:body>
-</w:document>
-"""
+from question_bank.documents.converters import (
+    ChainedDocxConverter,
+    LibreOfficeConverter,
+    WordComConverter,
+)
+from question_bank.domain import DocumentRole, ProcessingStatus
+from question_bank.paths import AppPaths
+from question_bank.services.import_job import DocxConversionChain, ImportJobService
+from question_bank.storage.database import Database
 
 
-def write_minimal_docx(path: Path) -> None:
-    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("[Content_Types].xml", CONTENT_TYPES)
-        archive.writestr("_rels/.rels", PACKAGE_RELS)
-        archive.writestr("word/document.xml", DOCUMENT_XML)
+SMOKE_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+
+
+def write_question_docx(path: Path) -> None:
+    document = Document()
+    document.add_paragraph("1. Question one")
+
+    formula_paragraph = document.add_paragraph()
+    formula = OxmlElement("m:oMath")
+    for token in ("x", "+", "1"):
+        math_run = OxmlElement("m:r")
+        math_text = OxmlElement("m:t")
+        math_text.text = token
+        math_run.append(math_text)
+        formula.append(math_run)
+    formula_paragraph._p.append(formula)
+
+    table = document.add_table(rows=1, cols=2)
+    table.cell(0, 0).text = "Left cell"
+    table.cell(0, 1).text = "Right cell"
+    document.add_picture(BytesIO(SMOKE_PNG), width=Inches(0.5))
+    document.add_page_break()
+    document.add_paragraph("2. Question two")
+    document.save(path)
 
 
 def assert_valid_pdf(path: Path) -> None:
@@ -65,8 +63,43 @@ def assert_no_conversion_residue(directory: Path) -> None:
     ]
 
 
+class UnavailableConverter:
+    def convert(self, source: Path, destination: Path) -> bool:
+        return False
+
+
+def run_full_import(
+    tmp_path: Path, converter: DocxConversionChain, engine_name: str
+) -> None:
+    source = tmp_path / f"{engine_name}-full-chain.docx"
+    write_question_docx(source)
+    paths = AppPaths.create(tmp_path / f"{engine_name}-data")
+    database = Database(paths.database)
+    database.initialize()
+    service = ImportJobService(database, paths, converter)
+
+    result = service.run(source, DocumentRole.QUESTION)
+    status, normalized_pdf, error_message = database.get_document_processing(
+        result.document_id
+    )
+
+    assert status is ProcessingStatus.COMPLETE
+    assert error_message is None
+    assert normalized_pdf is not None
+    assert_valid_pdf(normalized_pdf)
+    questions = database.list_questions(result.document_id)
+    assert result.question_count == len(questions) >= 2
+    assert {"1", "2"}.issubset(
+        {question.normalized_number for question in questions}
+    )
+    assert len(Database(paths.database).list_questions(result.document_id)) == len(
+        questions
+    )
+    assert_no_conversion_residue(paths.derived)
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Word COM requires Windows")
-def test_word_com_converts_real_minimal_docx(tmp_path: Path) -> None:
+def test_word_com_converts_real_question_docx(tmp_path: Path) -> None:
     try:
         import winreg
 
@@ -77,22 +110,51 @@ def test_word_com_converts_real_minimal_docx(tmp_path: Path) -> None:
 
     source = tmp_path / "word-smoke.docx"
     destination = tmp_path / "word-smoke.pdf"
-    write_minimal_docx(source)
+    write_question_docx(source)
 
     assert WordComConverter(timeout=60).convert(source, destination)
     assert_valid_pdf(destination)
     assert_no_conversion_residue(tmp_path)
 
 
-def test_libreoffice_converts_real_minimal_docx(tmp_path: Path) -> None:
+def test_libreoffice_converts_real_question_docx(tmp_path: Path) -> None:
     executable = shutil.which("soffice")
     if executable is None:
         pytest.skip("LibreOffice soffice is not available on PATH")
 
     source = tmp_path / "libreoffice-smoke.docx"
     destination = tmp_path / "libreoffice-smoke.pdf"
-    write_minimal_docx(source)
+    write_question_docx(source)
 
     assert LibreOfficeConverter(executable=executable).convert(source, destination)
     assert_valid_pdf(destination)
     assert_no_conversion_residue(tmp_path)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Word COM requires Windows")
+def test_word_com_full_docx_import_persists_split_questions(tmp_path: Path) -> None:
+    try:
+        import winreg
+
+        winreg.QueryValue(winreg.HKEY_CLASSES_ROOT, r"Word.Application\CLSID")
+        import win32com.client  # noqa: F401
+    except (ImportError, OSError):
+        pytest.skip("Microsoft Word COM is not registered")
+
+    converter = ChainedDocxConverter(
+        WordComConverter(timeout=60), UnavailableConverter()
+    )
+    run_full_import(tmp_path, converter, "word")
+
+
+def test_libreoffice_full_docx_import_persists_split_questions(
+    tmp_path: Path,
+) -> None:
+    executable = shutil.which("soffice")
+    if executable is None:
+        pytest.skip("LibreOffice soffice is not available on PATH")
+
+    converter = ChainedDocxConverter(
+        LibreOfficeConverter(executable=executable), UnavailableConverter()
+    )
+    run_full_import(tmp_path, converter, "libreoffice")
