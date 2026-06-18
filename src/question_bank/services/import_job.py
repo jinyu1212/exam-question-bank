@@ -55,7 +55,12 @@ class ImportJobService:
         return cls(
             database,
             paths,
-            ChainedDocxConverter(WordComConverter(), LibreOfficeConverter()),
+            ChainedDocxConverter(
+                WordComConverter(
+                    lock_path=paths.derived / ".word-conversion.lock"
+                ),
+                LibreOfficeConverter(),
+            ),
         )
 
     def run(self, source: Path, role: DocumentRole) -> ImportJobResult:

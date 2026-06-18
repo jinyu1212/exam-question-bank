@@ -12,6 +12,7 @@ dependencies = [
   "PyMuPDF>=1.25,<2",
   "pydantic>=2.10,<3",
   "platformdirs>=4.3,<5",
+  "psutil>=6,<8",
   "pywin32>=308; sys_platform == 'win32'",
 ]
 

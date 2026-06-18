@@ -10,7 +10,7 @@ import fitz
 import pytest
 
 from question_bank.domain import DocumentFormat, DocumentRole, ProcessingStatus
-from question_bank.documents.converters import ConversionError
+from question_bank.documents.converters import ConversionError, WordComConverter
 from question_bank.documents.importer import DocumentImporter
 from question_bank.paths import AppPaths
 from question_bank.services.import_job import ImportJobService
@@ -28,6 +28,18 @@ def app(tmp_path: Path) -> tuple[Database, AppPaths]:
 @pytest.fixture
 def sample_numbered_pdf(two_page_question_pdf: Path) -> Path:
     return two_page_question_pdf
+
+
+def test_default_service_uses_stable_data_root_word_lock(
+    app: tuple[Database, AppPaths],
+) -> None:
+    database, paths = app
+
+    service = ImportJobService.default(database, paths)
+
+    primary = service.converter.primary  # type: ignore[attr-defined]
+    assert isinstance(primary, WordComConverter)
+    assert primary.lock_path == paths.derived / ".word-conversion.lock"
 
 
 def test_run_imports_pdf_and_saves_numbered_questions(

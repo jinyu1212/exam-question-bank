@@ -14,6 +14,8 @@ from tempfile import TemporaryDirectory
 from typing import Any, Callable, Protocol
 
 import fitz
+import psutil
+from filelock import FileLock, Timeout as FileLockTimeout
 
 
 logger = logging.getLogger(__name__)
@@ -123,6 +125,24 @@ def _word_process_ids() -> set[int]:
     return process_ids
 
 
+def _list_worker_descendant_word_pids(
+    worker_pid: int, excluded_pids: set[int]
+) -> set[int]:
+    owned_pids: set[int] = set()
+    for process in psutil.process_iter(["pid", "name"]):
+        pid = process.info["pid"]
+        name = process.info["name"] or ""
+        if pid in excluded_pids or name.casefold() != "winword.exe":
+            continue
+        try:
+            ancestor_pids = {ancestor.pid for ancestor in process.parents()}
+        except psutil.Error:
+            continue
+        if worker_pid in ancestor_pids:
+            owned_pids.add(pid)
+    return owned_pids
+
+
 def _resolve_word_pid(word: Any, previous_process_ids: set[int]) -> int:
     import win32process
 
@@ -186,13 +206,31 @@ class WordComConverter:
         timeout: float = 120,
         process_context: Any = None,
         list_word_pids: Callable[[], set[int]] | None = None,
+        list_worker_word_pids: Callable[[int, set[int]], set[int]] | None = None,
+        lock_path: Path | None = None,
+        lock_timeout: float = 30,
     ) -> None:
         self.timeout = timeout
         self.process_context = process_context or multiprocessing.get_context("spawn")
         self._list_word_pids = list_word_pids or _word_process_ids
+        self._list_worker_word_pids = (
+            list_worker_word_pids or _list_worker_descendant_word_pids
+        )
+        self.lock_path = lock_path
+        self.lock_timeout = lock_timeout
 
     def convert(self, source: Path, destination: Path) -> bool:
         destination.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.lock_path or destination.parent / ".word-conversion.lock"
+        try:
+            with FileLock(lock_path).acquire(timeout=self.lock_timeout):
+                return self._convert_locked(source, destination)
+        except FileLockTimeout as error:
+            raise ConversionError(
+                f"Word conversion lock timeout: {lock_path}"
+            ) from error
+
+    def _convert_locked(self, source: Path, destination: Path) -> bool:
         pid_queue = self.process_context.Queue()
         process = None
         word_pid = None
@@ -201,6 +239,8 @@ class WordComConverter:
         timed_out = False
         conversion_succeeded = False
         preexisting_word_pids: set[int] = set()
+        owned_word_pids: set[int] = set()
+        ownership_error: ProcessCleanupError | None = None
         try:
             preexisting_word_pids = self._list_word_pids()
             process = self.process_context.Process(
@@ -221,6 +261,25 @@ class WordComConverter:
             word_pid, cleanup_reported, cleanup_error = self._read_word_events(
                 pid_queue, word_pid, cleanup_reported, cleanup_error
             )
+            if timed_out and word_pid is None and process.is_alive():
+                try:
+                    owned_word_pids = (
+                        self._list_worker_word_pids(
+                            process.pid, preexisting_word_pids
+                        )
+                        - preexisting_word_pids
+                    )
+                except Exception as error:
+                    ownership_error = ProcessCleanupError(
+                        "Could not determine ownership of Word processes after "
+                        f"worker timeout: {type(error).__name__}: {error}"
+                    )
+            if timed_out and word_pid is None and not owned_word_pids:
+                ownership_error = ownership_error or ProcessCleanupError(
+                    "Word worker timed out before reporting its PID; no Word process "
+                    "could be proven to belong to this worker. The user may need to "
+                    "check Word manually."
+                )
             if process.is_alive():
                 self._stop_worker_process(process)
             conversion_succeeded = (
@@ -248,20 +307,13 @@ class WordComConverter:
                     forced_word_cleanup = self._ensure_word_pid_stopped(word_pid)
                 except ProcessCleanupError as error:
                     pending_cleanup_error = pending_cleanup_error or error
-            elif process is not None and (timed_out or not conversion_succeeded):
-                try:
-                    new_word_pids = self._list_word_pids() - preexisting_word_pids
-                except Exception as error:
-                    pending_cleanup_error = pending_cleanup_error or ProcessCleanupError(
-                        "Could not enumerate Word processes after worker failure: "
-                        f"{type(error).__name__}: {error}"
-                    )
-                else:
-                    for new_word_pid in sorted(new_word_pids):
-                        try:
-                            self._ensure_word_pid_stopped(new_word_pid)
-                        except ProcessCleanupError as error:
-                            pending_cleanup_error = pending_cleanup_error or error
+            else:
+                for owned_word_pid in sorted(owned_word_pids):
+                    try:
+                        self._ensure_word_pid_stopped(owned_word_pid)
+                    except ProcessCleanupError as error:
+                        pending_cleanup_error = pending_cleanup_error or error
+                pending_cleanup_error = pending_cleanup_error or ownership_error
 
             if process is not None:
                 try:
