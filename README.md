@@ -5,8 +5,11 @@
 ## 开发环境
 
 - Python 3.12
-- 默认项目目录与数据目录均位于 `D:\BaiduSyncdisk\Codex共享\试题分类库软件`
-- 可通过环境变量 `QUESTION_BANK_DATA_ROOT` 覆盖数据子目录的位置
+- 默认项目目录为 `D:\BaiduSyncdisk\Codex共享\试题分类库软件`
+- 默认数据根目录为 `D:\BaiduSyncdisk\Codex共享\试题分类库软件\data`
+- 可通过环境变量 `QUESTION_BANK_DATA_ROOT` 覆盖数据根目录
+
+PDF 导入只需要安装项目的 Python 依赖。DOCX 高保真转换还需要本机安装 Microsoft Word；若 Word 不可用，则需要 PATH 中存在 LibreOffice 的 `soffice` 命令作为备用。两者都不可用时，DOCX 转换会明确失败。
 
 在项目目录中创建并激活 Python 3.12 虚拟环境后，安装开发依赖：
 
@@ -26,7 +29,7 @@ python -m pytest -v
 question-bank
 ```
 
-以上步骤可在全新 Python 3.12 环境中复现当前里程碑。
+以上步骤可在全新 Python 3.12 环境中复现 PDF 导入路径；复现 DOCX 转换还需满足上述 Word 或 LibreOffice 先决条件。
 
 ## 当前里程碑
 
