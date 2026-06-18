@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from question_bank.domain import (
@@ -63,8 +65,20 @@ class Database:
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
 
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        connection = self.connect()
+        try:
+            yield connection
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
     def initialize(self) -> None:
-        with self.connect() as connection:
+        with self._connection() as connection:
             connection.executescript(SCHEMA)
 
     def insert_document(
@@ -78,7 +92,15 @@ class Database:
         stored_path: Path,
         status: ProcessingStatus,
     ) -> int:
-        with self.connect() as connection:
+        data_root = self.path.parent.resolve()
+        absolute_stored_path = (
+            stored_path.resolve()
+            if stored_path.is_absolute()
+            else (data_root / stored_path).resolve()
+        )
+        relative_stored_path = absolute_stored_path.relative_to(data_root)
+
+        with self._connection() as connection:
             cursor = connection.execute(
                 """
                 INSERT INTO documents (
@@ -92,14 +114,14 @@ class Database:
                     role.value,
                     content_hash,
                     str(source_path),
-                    str(stored_path),
+                    str(relative_stored_path),
                     status.value,
                 ),
             )
             return cursor.lastrowid
 
     def find_document_id_by_hash(self, content_hash: str) -> int | None:
-        with self.connect() as connection:
+        with self._connection() as connection:
             row = connection.execute(
                 "SELECT id FROM documents WHERE content_hash = ?",
                 (content_hash,),
@@ -109,17 +131,21 @@ class Database:
     def find_document_storage_by_hash(
         self, content_hash: str
     ) -> tuple[int, Path] | None:
-        with self.connect() as connection:
+        with self._connection() as connection:
             row = connection.execute(
                 "SELECT id, stored_path FROM documents WHERE content_hash = ?",
                 (content_hash,),
             ).fetchone()
-        return None if row is None else (row["id"], Path(row["stored_path"]))
+        return (
+            None
+            if row is None
+            else (row["id"], self.path.parent.resolve() / row["stored_path"])
+        )
 
     def replace_questions(
         self, document_id: int, questions: list[QuestionDraft]
     ) -> None:
-        with self.connect() as connection:
+        with self._connection() as connection:
             connection.execute(
                 "DELETE FROM questions WHERE document_id = ?", (document_id,)
             )
@@ -144,7 +170,7 @@ class Database:
             )
 
     def list_questions(self, document_id: int) -> list[QuestionDraft]:
-        with self.connect() as connection:
+        with self._connection() as connection:
             rows = connection.execute(
                 """
                 SELECT original_number, normalized_number,
