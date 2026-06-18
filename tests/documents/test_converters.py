@@ -44,6 +44,8 @@ class FakeConverter:
             return True
         if self.action == "raise":
             raise RuntimeError("converter crashed")
+        if self.action == "cleanup_error":
+            raise converters.ProcessCleanupError("process tree still exists")
         return False
 
 
@@ -89,6 +91,19 @@ def test_chained_converter_continues_after_adapter_exception(tmp_path: Path) -> 
     assert result == "fallback"
     with fitz.open(destination) as document:
         assert document.page_count == 1
+
+
+def test_chained_converter_does_not_fallback_after_process_cleanup_failure(
+    tmp_path: Path,
+) -> None:
+    fallback = FakeConverter("pdf")
+
+    with pytest.raises(ConversionError, match="process tree still exists"):
+        ChainedDocxConverter(
+            FakeConverter("cleanup_error"), fallback
+        ).convert(tmp_path / "questions.docx", tmp_path / "questions.pdf")
+
+    assert fallback.calls == []
 
 
 def test_chained_converter_preserves_existing_destination_and_cleans_temps(
@@ -220,17 +235,61 @@ def test_libreoffice_taskkills_timed_out_process_tree_and_closes_streams(
             return 1
 
     monkeypatch.setattr(converters.subprocess, "Popen", lambda *a, **k: FakePopen())
-    monkeypatch.setattr(
-        converters.subprocess,
-        "run",
-        lambda command, **kwargs: events.append((command, kwargs)),
-    )
+    def taskkill(command: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        events.append((command, kwargs))
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(converters.subprocess, "run", taskkill)
 
     assert not LibreOfficeConverter().convert(
         tmp_path / "input.docx", tmp_path / "candidate" / "input.pdf"
     )
     assert (["taskkill", "/PID", "1357", "/T", "/F"], {"capture_output": True, "check": False, "timeout": 30}) in events
     assert events.count("close") == 2
+
+
+def test_libreoffice_rejects_failed_taskkill_when_pid_still_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FakeStream:
+        def close(self) -> None:
+            pass
+
+    class FakePopen:
+        pid = 2468
+        returncode = None
+        stdout = FakeStream()
+        stderr = FakeStream()
+
+        def communicate(self, timeout: float) -> tuple[bytes, bytes]:
+            raise subprocess.TimeoutExpired("soffice", timeout)
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.returncode = 1
+
+        def kill(self) -> None:
+            self.returncode = 1
+
+        def wait(self, timeout: float) -> int:
+            self.returncode = 1
+            return 1
+
+    monkeypatch.setattr(converters.shutil, "which", lambda executable: "soffice.exe")
+    monkeypatch.setattr(converters.subprocess, "Popen", lambda *a, **k: FakePopen())
+    monkeypatch.setattr(
+        converters.subprocess,
+        "run",
+        lambda command, **kwargs: subprocess.CompletedProcess(command, 1),
+    )
+    monkeypatch.setattr(converters, "_windows_pid_exists", lambda pid: True, raising=False)
+
+    with pytest.raises(ConversionError, match="taskkill returned 1"):
+        LibreOfficeConverter().convert(
+            tmp_path / "input.docx", tmp_path / "candidate" / "input.pdf"
+        )
 
 
 def test_libreoffice_returns_false_when_popen_cannot_start(
@@ -299,9 +358,12 @@ def test_word_converter_terminates_timed_out_process(tmp_path: Path) -> None:
             return FakeProcess()
 
     original_run = converters.subprocess.run
-    converters.subprocess.run = lambda command, **kwargs: events.append(  # type: ignore[assignment]
-        (command, kwargs)
-    )
+
+    def taskkill(command: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        events.append((command, kwargs))
+        return subprocess.CompletedProcess(command, 0)
+
+    converters.subprocess.run = taskkill  # type: ignore[assignment]
     converter = WordComConverter(timeout=0.25, process_context=FakeContext())
     try:
         result = converter.convert(
@@ -316,6 +378,67 @@ def test_word_converter_terminates_timed_out_process(tmp_path: Path) -> None:
     assert (["taskkill", "/PID", "4321", "/T", "/F"], {"capture_output": True, "check": False, "timeout": 30}) in events
     assert "process.close" in events
     assert "queue.close" in events
+
+
+def test_word_converter_rejects_failed_taskkill_when_word_pid_still_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FakeQueue:
+        def __init__(self) -> None:
+            self.values = [4321]
+
+        def get_nowait(self) -> int:
+            if not self.values:
+                raise queue.Empty
+            return self.values.pop(0)
+
+        def close(self) -> None:
+            pass
+
+        def join_thread(self) -> None:
+            pass
+
+    class FakeProcess:
+        exitcode = None
+        pid = 1234
+        alive = True
+
+        def start(self) -> None:
+            pass
+
+        def join(self, timeout: float | None = None) -> None:
+            pass
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+        def terminate(self) -> None:
+            self.alive = False
+
+        def kill(self) -> None:
+            self.alive = False
+
+        def close(self) -> None:
+            pass
+
+    class FakeContext:
+        def Queue(self) -> FakeQueue:
+            return FakeQueue()
+
+        def Process(self, **kwargs: object) -> FakeProcess:
+            return FakeProcess()
+
+    monkeypatch.setattr(
+        converters.subprocess,
+        "run",
+        lambda command, **kwargs: subprocess.CompletedProcess(command, 1),
+    )
+    monkeypatch.setattr(converters, "_windows_pid_exists", lambda pid: True, raising=False)
+
+    with pytest.raises(ConversionError, match="taskkill returned 1"):
+        WordComConverter(timeout=0.01, process_context=FakeContext()).convert(
+            tmp_path / "input.docx", tmp_path / "output.pdf"
+        )
 
 
 def test_word_converter_reports_cleanup_failure_when_process_survives_kill(
@@ -362,7 +485,11 @@ def test_word_converter_reports_cleanup_failure_when_process_survives_kill(
         def Process(self, **kwargs: object) -> FakeProcess:
             return FakeProcess()
 
-    monkeypatch.setattr(converters.subprocess, "run", lambda *a, **k: None)
+    monkeypatch.setattr(
+        converters.subprocess,
+        "run",
+        lambda command, **kwargs: subprocess.CompletedProcess(command, 0),
+    )
 
     with pytest.raises(ConversionError, match="still alive after kill"):
         WordComConverter(timeout=0.01, process_context=FakeContext()).convert(

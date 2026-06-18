@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import logging
 import multiprocessing
 import os
@@ -22,8 +23,57 @@ class ConversionError(RuntimeError):
     """Raised when no configured converter can create a valid PDF."""
 
 
+class ProcessCleanupError(ConversionError):
+    """Raised when a converter process cannot be confirmed as stopped."""
+
+
 class Converter(Protocol):
     def convert(self, source: Path, destination: Path) -> bool: ...
+
+
+def _windows_pid_exists(pid: int) -> bool | None:
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_process = kernel32.OpenProcess
+        open_process.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        open_process.restype = ctypes.c_void_p
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [ctypes.c_void_p]
+        close_handle.restype = ctypes.c_int
+        handle = open_process(0x1000, False, pid)
+        if handle:
+            close_handle(handle)
+            return True
+        if ctypes.get_last_error() == 87:
+            return False
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def _run_windows_taskkill(pid: int, label: str) -> str | None:
+    try:
+        result = subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"{label} taskkill failed: {type(error).__name__}: {error}"
+    if result.returncode != 0:
+        return f"{label} taskkill returned {result.returncode} for PID {pid}"
+    return None
+
+
+def _confirm_taskkill_cleanup(pid: int, failure: str | None) -> None:
+    if failure is None:
+        return
+    exists = _windows_pid_exists(pid)
+    if exists is not False:
+        status = "still exists" if exists else "existence could not be confirmed"
+        raise ProcessCleanupError(f"{failure}; PID {pid} {status}")
+    logger.warning("%s, but PID no longer exists", failure)
 
 
 def _word_com_worker(source: str, destination: str, pid_queue: Any) -> None:
@@ -114,16 +164,9 @@ class WordComConverter:
     @staticmethod
     def _stop_timed_out_process(process: Any, word_pid: int | None) -> None:
         target_pid = word_pid or process.pid
+        taskkill_failure = None
         if os.name == "nt":
-            try:
-                subprocess.run(
-                    ["taskkill", "/PID", str(target_pid), "/T", "/F"],
-                    capture_output=True,
-                    check=False,
-                    timeout=30,
-                )
-            except (OSError, subprocess.TimeoutExpired) as error:
-                logger.warning("Failed to taskkill Word process tree: %s", error)
+            taskkill_failure = _run_windows_taskkill(target_pid, "Word cleanup")
 
         if process.is_alive():
             process.terminate()
@@ -132,9 +175,10 @@ class WordComConverter:
             process.kill()
         process.join(5)
         if process.is_alive():
-            raise ConversionError(
+            raise ProcessCleanupError(
                 f"Word worker {process.pid} is still alive after kill"
             )
+        _confirm_taskkill_cleanup(target_pid, taskkill_failure)
 
 
 class LibreOfficeConverter:
@@ -193,16 +237,11 @@ class LibreOfficeConverter:
 
     @staticmethod
     def _stop_timed_out_process(process: Any) -> None:
+        taskkill_failure = None
         if os.name == "nt":
-            try:
-                subprocess.run(
-                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                    capture_output=True,
-                    check=False,
-                    timeout=30,
-                )
-            except (OSError, subprocess.TimeoutExpired) as error:
-                logger.warning("Failed to taskkill LibreOffice process tree: %s", error)
+            taskkill_failure = _run_windows_taskkill(
+                process.pid, "LibreOffice cleanup"
+            )
         elif process.poll() is None:
             process.terminate()
 
@@ -214,13 +253,14 @@ class LibreOfficeConverter:
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired as error:
-                raise ConversionError(
+                raise ProcessCleanupError(
                     f"LibreOffice process {process.pid} is still alive after kill"
                 ) from error
         if process.poll() is None:
-            raise ConversionError(
+            raise ProcessCleanupError(
                 f"LibreOffice process {process.pid} is still alive after cleanup"
             )
+        _confirm_taskkill_cleanup(process.pid, taskkill_failure)
 
 
 class ChainedDocxConverter:
@@ -259,6 +299,8 @@ class ChainedDocxConverter:
                         _ = document.page_count
                     os.replace(candidate, destination)
                     published = True
+            except ProcessCleanupError:
+                raise
             except Exception as error:
                 failures.append(f"{name}: {type(error).__name__}: {error}")
             finally:
