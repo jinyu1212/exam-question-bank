@@ -9,9 +9,9 @@ from question_bank.services.import_job import ImportJobService
 
 
 class WorkerSignals(QObject):
-    succeeded = Signal(object)
-    failed = Signal(str)
-    finished = Signal(object)
+    succeeded = Signal(str, object)
+    failed = Signal(str, str)
+    finished = Signal(str)
 
 
 class ImportWorker(QRunnable):
@@ -20,17 +20,20 @@ class ImportWorker(QRunnable):
         service: ImportJobService,
         source: Path,
         role: DocumentRole,
+        task_id: str,
     ) -> None:
         super().__init__()
         self.service = service
         self.source = source
         self.role = role
+        self.task_id = task_id
         self.signals = WorkerSignals()
 
     def run(self) -> None:
         try:
-            self.signals.succeeded.emit(self.service.run(self.source, self.role))
+            result = self.service.run(self.source, self.role)
+            self.signals.succeeded.emit(self.task_id, result)
         except Exception as error:
-            self.signals.failed.emit(str(error))
+            self.signals.failed.emit(self.task_id, str(error))
         finally:
-            self.signals.finished.emit(self)
+            self.signals.finished.emit(self.task_id)
