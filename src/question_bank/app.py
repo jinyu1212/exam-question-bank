@@ -1,15 +1,33 @@
 from __future__ import annotations
 
+import os
 import sys
-from PySide6.QtWidgets import QApplication, QLabel, QMainWindow
+from pathlib import Path
+
+from PySide6.QtWidgets import QApplication
+
+from question_bank.paths import AppPaths
+from question_bank.services.import_job import ImportJobService
+from question_bank.storage.database import Database
+from question_bank.ui.main_window import MainWindow
 
 
-def build_application(argv: list[str]) -> tuple[QApplication, QMainWindow]:
+DEFAULT_DATA_ROOT = Path(r"D:\BaiduSyncdisk\Codex共享\试题分类库软件\data")
+
+
+def build_application(
+    argv: list[str], data_root: Path | None = None
+) -> tuple[QApplication, MainWindow]:
     app = QApplication.instance() or QApplication(argv)
     app.setApplicationName("试题分类库")
-    window = QMainWindow()
-    window.setWindowTitle("试题分类库")
-    window.setCentralWidget(QLabel("尚未导入文件"))
+    root = data_root or Path(
+        os.environ.get("QUESTION_BANK_DATA_ROOT", DEFAULT_DATA_ROOT)
+    )
+    paths = AppPaths.create(root)
+    database = Database(paths.database)
+    database.initialize()
+    service = ImportJobService.default(database, paths)
+    window = MainWindow(service)
     return app, window
 
 
