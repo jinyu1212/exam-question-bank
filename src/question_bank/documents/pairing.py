@@ -1,4 +1,6 @@
+from collections import Counter
 from difflib import SequenceMatcher
+import math
 from pathlib import Path
 import re
 import unicodedata
@@ -18,23 +20,36 @@ def suggest_pairs(
     answer_names: list[str],
     threshold: float = 0.88,
 ) -> list[tuple[str, str, float]]:
+    if not math.isfinite(threshold) or not 0 <= threshold <= 1:
+        raise ValueError("threshold must be finite and between 0 and 1")
+
     suggestions: list[tuple[str, str, float]] = []
     for question_name in question_names:
         question_stem = canonical_stem(question_name)
+        if not question_stem:
+            continue
         candidates = sorted(
             (
                 (
-                    SequenceMatcher(None, question_stem, canonical_stem(answer_name)).ratio(),
+                    SequenceMatcher(None, question_stem, answer_stem).ratio(),
                     answer_name,
                 )
                 for answer_name in answer_names
+                if (answer_stem := canonical_stem(answer_name))
             ),
             reverse=True,
         )
         if not candidates or candidates[0][0] < threshold:
             continue
-        if len(candidates) > 1 and candidates[0][0] - candidates[1][0] < 0.05:
-            continue
+        if len(candidates) > 1:
+            second_score = candidates[1][0]
+            if second_score >= threshold or candidates[0][0] - second_score < 0.05:
+                continue
         score, answer_name = candidates[0]
         suggestions.append((question_name, answer_name, round(score, 3)))
-    return suggestions
+    answer_counts = Counter(answer_name for _, answer_name, _ in suggestions)
+    return [
+        suggestion
+        for suggestion in suggestions
+        if answer_counts[suggestion[1]] == 1
+    ]
