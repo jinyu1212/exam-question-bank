@@ -92,13 +92,7 @@ class Database:
         stored_path: Path,
         status: ProcessingStatus,
     ) -> int:
-        data_root = self.path.parent.resolve()
-        absolute_stored_path = (
-            stored_path.resolve()
-            if stored_path.is_absolute()
-            else (data_root / stored_path).resolve()
-        )
-        relative_stored_path = absolute_stored_path.relative_to(data_root)
+        relative_stored_path = self._relative_data_path(stored_path)
 
         with self._connection() as connection:
             cursor = connection.execute(
@@ -179,14 +173,8 @@ class Database:
     ) -> None:
         relative_normalized_path: str | None = None
         if normalized_pdf_path is not None:
-            data_root = self.path.parent.resolve()
-            absolute_normalized_path = (
-                normalized_pdf_path.resolve()
-                if normalized_pdf_path.is_absolute()
-                else (data_root / normalized_pdf_path).resolve()
-            )
             relative_normalized_path = str(
-                absolute_normalized_path.relative_to(data_root)
+                self._relative_data_path(normalized_pdf_path)
             )
 
         with self._connection() as connection:
@@ -200,6 +188,51 @@ class Database:
                     status.value,
                     relative_normalized_path,
                     error_message,
+                    document_id,
+                ),
+            )
+
+    def replace_questions_and_complete(
+        self,
+        document_id: int,
+        questions: list[QuestionDraft],
+        normalized_pdf_path: Path,
+    ) -> None:
+        relative_normalized_path = str(
+            self._relative_data_path(normalized_pdf_path)
+        )
+        with self._connection() as connection:
+            connection.execute(
+                "DELETE FROM questions WHERE document_id = ?", (document_id,)
+            )
+            connection.executemany(
+                """
+                INSERT INTO questions (
+                    document_id, original_number, normalized_number,
+                    start_page, end_page, extracted_text
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        document_id,
+                        question.original_number,
+                        question.normalized_number,
+                        question.start_page,
+                        question.end_page,
+                        question.text,
+                    )
+                    for question in questions
+                ],
+            )
+            connection.execute(
+                """
+                UPDATE documents
+                SET status = ?, normalized_pdf_path = ?, error_message = NULL
+                WHERE id = ?
+                """,
+                (
+                    ProcessingStatus.COMPLETE.value,
+                    relative_normalized_path,
                     document_id,
                 ),
             )
@@ -224,6 +257,13 @@ class Database:
             else self.path.parent.resolve() / row["normalized_pdf_path"]
         )
         return ProcessingStatus(row["status"]), normalized_path, row["error_message"]
+
+    def _relative_data_path(self, path: Path) -> Path:
+        data_root = self.path.parent.resolve()
+        absolute_path = (
+            path.resolve() if path.is_absolute() else (data_root / path).resolve()
+        )
+        return absolute_path.relative_to(data_root)
 
     def list_questions(self, document_id: int) -> list[QuestionDraft]:
         with self._connection() as connection:

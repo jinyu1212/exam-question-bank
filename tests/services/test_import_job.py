@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import shutil
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import fitz
 import pytest
 
 from question_bank.domain import DocumentFormat, DocumentRole, ProcessingStatus
+from question_bank.documents.converters import ConversionError
+from question_bank.documents.importer import DocumentImporter
 from question_bank.paths import AppPaths
 from question_bank.services.import_job import ImportJobService
 from question_bank.storage.database import Database
@@ -84,7 +89,7 @@ def test_docx_uses_injected_converter_and_saves_questions(
         def convert(self, input_path: Path, destination: Path) -> str:
             calls.append((input_path, destination))
             shutil.copyfile(sample_numbered_pdf, destination)
-            return "fake"
+            return "primary"
 
     result = ImportJobService(database, paths, FakeConverter()).run(
         source, DocumentRole.QUESTION
@@ -121,31 +126,20 @@ def test_pdf_without_numbered_questions_records_failed_status(
     assert error == "未识别到规范题号"
 
 
-def test_completion_failure_does_not_leave_complete_status(
+def test_atomic_completion_failure_does_not_leave_new_questions(
     app: tuple[Database, AppPaths],
     sample_numbered_pdf: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     database, paths = app
-    real_update = database.update_document_processing
-
-    def fail_complete(
-        document_id: int,
-        *,
-        status: ProcessingStatus,
-        normalized_pdf_path: Path | None = None,
-        error_message: str | None = None,
-    ) -> None:
-        if status is ProcessingStatus.COMPLETE:
-            raise RuntimeError("completion update failed")
-        real_update(
-            document_id,
-            status=status,
-            normalized_pdf_path=normalized_pdf_path,
-            error_message=error_message,
-        )
-
-    monkeypatch.setattr(database, "update_document_processing", fail_complete)
+    monkeypatch.setattr(
+        database,
+        "replace_questions_and_complete",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            RuntimeError("completion update failed")
+        ),
+        raising=False,
+    )
 
     with pytest.raises(RuntimeError, match="completion update failed"):
         ImportJobService.default(database, paths).run(
@@ -158,7 +152,177 @@ def test_completion_failure_does_not_leave_complete_status(
     assert status is ProcessingStatus.FAILED
     assert normalized_path is None
     assert error == "completion update failed"
-    assert len(database.list_questions(document_id)) == 2
+    assert database.list_questions(document_id) == []
+
+
+@pytest.mark.parametrize(
+    "stale_status", [ProcessingStatus.FAILED, ProcessingStatus.PROCESSING]
+)
+def test_duplicate_failed_or_stale_processing_document_is_retried(
+    app: tuple[Database, AppPaths],
+    sample_numbered_pdf: Path,
+    stale_status: ProcessingStatus,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database, paths = app
+    imported = DocumentImporter(database, paths).import_file(
+        sample_numbered_pdf, DocumentRole.QUESTION
+    )
+    database.update_document_processing(imported.document_id, status=stale_status)
+
+    result = ImportJobService.default(database, paths).run(
+        sample_numbered_pdf, DocumentRole.QUESTION
+    )
+
+    assert result.document_id == imported.document_id
+    assert result.question_count == 2
+    assert result.duplicate is True
+    assert database.get_document_processing(imported.document_id)[0] is ProcessingStatus.COMPLETE
+
+
+def test_complete_document_without_questions_is_reprocessed(
+    app: tuple[Database, AppPaths], sample_numbered_pdf: Path
+) -> None:
+    database, paths = app
+    imported = DocumentImporter(database, paths).import_file(
+        sample_numbered_pdf, DocumentRole.QUESTION
+    )
+    database.update_document_processing(
+        imported.document_id,
+        status=ProcessingStatus.COMPLETE,
+        normalized_pdf_path=imported.stored_path,
+    )
+
+    result = ImportJobService.default(database, paths).run(
+        sample_numbered_pdf, DocumentRole.QUESTION
+    )
+
+    assert result.question_count == 2
+    assert result.duplicate is True
+
+
+def test_concurrent_duplicate_waits_and_only_extracts_once(
+    app: tuple[Database, AppPaths],
+    sample_numbered_pdf: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database, paths = app
+    import question_bank.services.import_job as import_job_module
+
+    real_extract = import_job_module.extract_text_blocks
+    extraction_count = 0
+    counter_lock = threading.Lock()
+
+    def slow_extract(path: Path):
+        nonlocal extraction_count
+        with counter_lock:
+            extraction_count += 1
+        time.sleep(0.15)
+        return real_extract(path)
+
+    monkeypatch.setattr(import_job_module, "extract_text_blocks", slow_extract)
+    services = [
+        ImportJobService.default(database, paths),
+        ImportJobService.default(database, paths),
+    ]
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(
+            executor.map(
+                lambda service: service.run(
+                    sample_numbered_pdf, DocumentRole.QUESTION
+                ),
+                services,
+            )
+        )
+
+    assert {result.document_id for result in results} == {results[0].document_id}
+    assert [result.question_count for result in results] == [2, 2]
+    assert extraction_count == 1
+    assert (paths.root / ".jobs").resolve().parent == paths.root.resolve()
+    assert (paths.root / ".jobs").is_dir()
+
+
+def test_docx_converter_false_is_failure_even_if_it_leaves_a_pdf(
+    app: tuple[Database, AppPaths],
+    tmp_path: Path,
+    sample_numbered_pdf: Path,
+) -> None:
+    database, paths = app
+    source = tmp_path / "questions.docx"
+    _write_minimal_docx(source)
+
+    class FalseConverter:
+        def convert(self, input_path: Path, destination: Path) -> bool:
+            shutil.copyfile(sample_numbered_pdf, destination)
+            return False
+
+    with pytest.raises(ConversionError, match="invalid result"):
+        ImportJobService(database, paths, FalseConverter()).run(
+            source, DocumentRole.QUESTION
+        )
+
+    document_id = database.find_document_id_by_hash(_sha256(source))
+    assert document_id is not None
+    assert database.list_questions(document_id) == []
+    assert database.get_document_processing(document_id)[0] is ProcessingStatus.FAILED
+
+
+def test_job_lock_timeout_is_recorded_as_failed(
+    app: tuple[Database, AppPaths],
+    sample_numbered_pdf: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database, paths = app
+    from filelock import Timeout
+
+    class TimeoutLock:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def acquire(self, *args: object, **kwargs: object) -> None:
+            raise Timeout("busy.lock")
+
+    monkeypatch.setattr("question_bank.services.import_job.FileLock", TimeoutLock)
+
+    with pytest.raises(RuntimeError, match="处理锁超时"):
+        ImportJobService.default(database, paths).run(
+            sample_numbered_pdf, DocumentRole.QUESTION
+        )
+
+    document_id = database.find_document_id_by_hash(_sha256(sample_numbered_pdf))
+    assert document_id is not None
+    status, _, error = database.get_document_processing(document_id)
+    assert status is ProcessingStatus.FAILED
+    assert error is not None and "处理锁超时" in error
+
+
+def test_job_lock_io_failure_is_wrapped_and_recorded(
+    app: tuple[Database, AppPaths],
+    sample_numbered_pdf: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database, paths = app
+
+    class BrokenLock:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def acquire(self, *args: object, **kwargs: object) -> None:
+            raise OSError("lock filesystem unavailable")
+
+    monkeypatch.setattr("question_bank.services.import_job.FileLock", BrokenLock)
+
+    with pytest.raises(RuntimeError, match="处理锁失败") as caught:
+        ImportJobService.default(database, paths).run(
+            sample_numbered_pdf, DocumentRole.QUESTION
+        )
+
+    assert isinstance(caught.value.__cause__, OSError)
+    document_id = database.find_document_id_by_hash(_sha256(sample_numbered_pdf))
+    assert document_id is not None
+    status, _, error = database.get_document_processing(document_id)
+    assert status is ProcessingStatus.FAILED
+    assert error is not None and "处理锁失败" in error
 
 
 def test_failed_status_update_keeps_original_exception_as_primary(

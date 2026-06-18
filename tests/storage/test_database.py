@@ -90,6 +90,42 @@ def test_replace_questions_rolls_back_when_an_insert_fails(tmp_path: Path) -> No
     assert database.list_questions(document_id) == [old_question]
 
 
+def test_replace_questions_and_complete_rolls_back_questions_and_status(
+    tmp_path: Path,
+) -> None:
+    database = Database(tmp_path / "question-bank.sqlite3")
+    database.initialize()
+    document_id = insert_document(database, tmp_path)
+    old_question = QuestionDraft("1.", "1", 1, 1, "old")
+    new_question = QuestionDraft("2.", "2", 2, 2, "new")
+    database.replace_questions(document_id, [old_question])
+    database.update_document_processing(
+        document_id, status=ProcessingStatus.PROCESSING
+    )
+    normalized = tmp_path / "derived" / "normalized.pdf"
+    normalized.parent.mkdir()
+    normalized.write_bytes(b"pdf")
+    with database._connection() as connection:
+        connection.execute(
+            """
+            CREATE TRIGGER fail_complete BEFORE UPDATE ON documents
+            WHEN NEW.status = 'complete'
+            BEGIN SELECT RAISE(ABORT, 'completion update failed'); END
+            """
+        )
+
+    with pytest.raises(sqlite3.IntegrityError, match="completion update failed"):
+        database.replace_questions_and_complete(
+            document_id, [new_question], normalized
+        )
+
+    assert database.list_questions(document_id) == [old_question]
+    status, normalized_path, error = database.get_document_processing(document_id)
+    assert status is ProcessingStatus.PROCESSING
+    assert normalized_path is None
+    assert error is None
+
+
 def test_stored_path_must_be_inside_database_root(tmp_path: Path) -> None:
     database = Database(tmp_path / "data" / "question-bank.sqlite3")
     database.path.parent.mkdir()
