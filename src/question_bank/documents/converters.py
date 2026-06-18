@@ -24,11 +24,29 @@ class ConversionError(RuntimeError):
 
 
 class ProcessCleanupError(ConversionError):
-    """Raised when a converter process cannot be confirmed as stopped."""
+    """Raised when converter processes or temporary files cannot be cleaned."""
 
 
 class Converter(Protocol):
     def convert(self, source: Path, destination: Path) -> bool: ...
+
+
+def _remove_temporary_directory(path: Path, attempts: int = 3) -> None:
+    last_error: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            shutil.rmtree(path)
+            return
+        except Exception as error:
+            last_error = error
+            if attempt + 1 < attempts:
+                time.sleep(0.05 * (attempt + 1))
+
+    assert last_error is not None
+    raise ProcessCleanupError(
+        f"Could not clean temporary conversion directory {path}: "
+        f"{type(last_error).__name__}: {last_error}"
+    ) from last_error
 
 
 def _windows_pid_exists(pid: int) -> bool | None:
@@ -40,10 +58,18 @@ def _windows_pid_exists(pid: int) -> bool | None:
         close_handle = kernel32.CloseHandle
         close_handle.argtypes = [ctypes.c_void_p]
         close_handle.restype = ctypes.c_int
+        get_exit_code = kernel32.GetExitCodeProcess
+        get_exit_code.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        get_exit_code.restype = ctypes.c_int
         handle = open_process(0x1000, False, pid)
         if handle:
-            close_handle(handle)
-            return True
+            exit_code = ctypes.c_uint32()
+            try:
+                if get_exit_code(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == 259
+                return None
+            finally:
+                close_handle(handle)
         if ctypes.get_last_error() == 87:
             return False
     except (AttributeError, OSError):
@@ -76,9 +102,44 @@ def _confirm_taskkill_cleanup(pid: int, failure: str | None) -> None:
     logger.warning("%s, but PID no longer exists", failure)
 
 
+def _word_process_ids() -> set[int]:
+    import win32api
+    import win32con
+    import win32process
+
+    process_ids: set[int] = set()
+    access = win32con.PROCESS_QUERY_INFORMATION | win32con.PROCESS_VM_READ
+    for pid in win32process.EnumProcesses():
+        try:
+            handle = win32api.OpenProcess(access, False, pid)
+            try:
+                executable = win32process.GetModuleFileNameEx(handle, 0)
+            finally:
+                handle.Close()
+        except Exception:
+            continue
+        if executable.lower().endswith("winword.exe"):
+            process_ids.add(pid)
+    return process_ids
+
+
+def _resolve_word_pid(word: Any, previous_process_ids: set[int]) -> int:
+    import win32process
+
+    try:
+        _, pid = win32process.GetWindowThreadProcessId(word.Hwnd)
+        return pid
+    except AttributeError:
+        new_process_ids = _word_process_ids() - previous_process_ids
+        if len(new_process_ids) == 1:
+            return new_process_ids.pop()
+        raise ProcessCleanupError(
+            "Could not identify the Microsoft Word process created by DispatchEx"
+        )
+
+
 def _word_com_worker(source: str, destination: str, pid_queue: Any) -> None:
     import pythoncom
-    import win32process
 
     pythoncom.CoInitialize()
     word = None
@@ -86,27 +147,37 @@ def _word_com_worker(source: str, destination: str, pid_queue: Any) -> None:
     try:
         import win32com.client
 
+        previous_word_process_ids = _word_process_ids()
         destination_path = Path(destination)
         destination_path.parent.mkdir(parents=True, exist_ok=True)
         word = win32com.client.DispatchEx("Word.Application")
-        _, word_pid = win32process.GetWindowThreadProcessId(word.Hwnd)
-        pid_queue.put(word_pid)
+        word_pid = _resolve_word_pid(word, previous_word_process_ids)
+        pid_queue.put(("pid", word_pid))
         word.Visible = False
         word.DisplayAlerts = 0
         document = word.Documents.Open(str(Path(source).resolve()), ReadOnly=True)
         document.ExportAsFixedFormat(str(destination_path.resolve()), 17)
     finally:
+        cleanup_failures: list[str] = []
         if document is not None:
             try:
                 document.Close(False)
-            except Exception:
-                pass
+            except Exception as error:
+                cleanup_failures.append(
+                    f"document.Close failed: {type(error).__name__}: {error}"
+                )
         if word is not None:
             try:
                 word.Quit()
-            except Exception:
-                pass
+            except Exception as error:
+                cleanup_failures.append(
+                    f"word.Quit failed: {type(error).__name__}: {error}"
+                )
+        cleanup_error = "; ".join(cleanup_failures) or None
+        pid_queue.put(("cleanup", cleanup_error))
         pythoncom.CoUninitialize()
+        if cleanup_error is not None:
+            raise ProcessCleanupError(cleanup_error)
 
 
 class WordComConverter:
@@ -118,30 +189,58 @@ class WordComConverter:
         destination.parent.mkdir(parents=True, exist_ok=True)
         pid_queue = self.process_context.Queue()
         process = None
+        word_pid = None
+        cleanup_reported = False
+        cleanup_error = None
+        timed_out = False
+        conversion_succeeded = False
         try:
             process = self.process_context.Process(
                 target=_word_com_worker,
                 args=(str(source), str(destination), pid_queue),
             )
             process.start()
-            word_pid = None
             deadline = time.monotonic() + self.timeout
             while process.is_alive():
-                word_pid = self._read_word_pid(pid_queue, word_pid)
+                word_pid, cleanup_reported, cleanup_error = self._read_word_events(
+                    pid_queue, word_pid, cleanup_reported, cleanup_error
+                )
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    timed_out = True
                     break
                 process.join(min(0.1, remaining))
-            word_pid = self._read_word_pid(pid_queue, word_pid)
+            word_pid, cleanup_reported, cleanup_error = self._read_word_events(
+                pid_queue, word_pid, cleanup_reported, cleanup_error
+            )
             if process.is_alive():
-                self._stop_timed_out_process(process, word_pid)
-                return False
-            return process.exitcode == 0 and destination.exists()
+                self._stop_worker_process(process)
+            conversion_succeeded = (
+                not timed_out and process.exitcode == 0 and destination.exists()
+            )
         except ConversionError:
             raise
         except Exception:
-            return False
+            conversion_succeeded = False
         finally:
+            pending_cleanup_error: ProcessCleanupError | None = None
+            if process is not None:
+                if process.is_alive():
+                    try:
+                        self._stop_worker_process(process)
+                    except ProcessCleanupError as error:
+                        pending_cleanup_error = error
+                word_pid, cleanup_reported, cleanup_error = self._read_word_events(
+                    pid_queue, word_pid, cleanup_reported, cleanup_error
+                )
+
+            forced_word_cleanup = False
+            if word_pid is not None:
+                try:
+                    forced_word_cleanup = self._ensure_word_pid_stopped(word_pid)
+                except ProcessCleanupError as error:
+                    pending_cleanup_error = pending_cleanup_error or error
+
             if process is not None:
                 try:
                     process.close()
@@ -153,21 +252,45 @@ class WordComConverter:
             except Exception as error:
                 logger.error("Failed to close Word PID queue: %s", error)
 
+            if pending_cleanup_error is not None:
+                raise pending_cleanup_error
+            if cleanup_error is not None:
+                raise ProcessCleanupError(cleanup_error)
+            if word_pid is not None and not cleanup_reported and not timed_out:
+                raise ProcessCleanupError(
+                    f"Word worker did not report cleanup status for PID {word_pid}"
+                )
+            if forced_word_cleanup and conversion_succeeded:
+                raise ProcessCleanupError(
+                    f"Word PID {word_pid} required forced cleanup after conversion"
+                )
+
+        return conversion_succeeded
+
     @staticmethod
-    def _read_word_pid(pid_queue: Any, current: int | None) -> int | None:
+    def _read_word_events(
+        pid_queue: Any,
+        current_pid: int | None,
+        cleanup_reported: bool,
+        cleanup_error: str | None,
+    ) -> tuple[int | None, bool, str | None]:
         try:
             while True:
-                current = pid_queue.get_nowait()
+                event = pid_queue.get_nowait()
+                if isinstance(event, tuple) and len(event) == 2:
+                    kind, value = event
+                    if kind == "pid":
+                        current_pid = int(value)
+                    elif kind == "cleanup":
+                        cleanup_reported = True
+                        cleanup_error = None if value is None else str(value)
+                elif isinstance(event, int):
+                    current_pid = event
         except queue.Empty:
-            return current
+            return current_pid, cleanup_reported, cleanup_error
 
     @staticmethod
-    def _stop_timed_out_process(process: Any, word_pid: int | None) -> None:
-        target_pid = word_pid or process.pid
-        taskkill_failure = None
-        if os.name == "nt":
-            taskkill_failure = _run_windows_taskkill(target_pid, "Word cleanup")
-
+    def _stop_worker_process(process: Any) -> None:
         if process.is_alive():
             process.terminate()
         process.join(5)
@@ -178,7 +301,34 @@ class WordComConverter:
             raise ProcessCleanupError(
                 f"Word worker {process.pid} is still alive after kill"
             )
-        _confirm_taskkill_cleanup(target_pid, taskkill_failure)
+
+    @staticmethod
+    def _ensure_word_pid_stopped(word_pid: int) -> bool:
+        if _windows_pid_exists(word_pid) is False:
+            return False
+
+        for _ in range(100):
+            time.sleep(0.1)
+            if _windows_pid_exists(word_pid) is False:
+                return False
+
+        if os.name != "nt":
+            raise ProcessCleanupError(
+                f"Word PID {word_pid} existence could not be confirmed"
+            )
+
+        taskkill_failure = _run_windows_taskkill(word_pid, "Word cleanup")
+        for _ in range(10):
+            exists = _windows_pid_exists(word_pid)
+            if exists is False:
+                if taskkill_failure is not None:
+                    logger.warning("%s, but PID no longer exists", taskkill_failure)
+                return True
+            time.sleep(0.1)
+
+        status = "still exists" if exists else "existence could not be confirmed"
+        failure = taskkill_failure or "Word cleanup taskkill did not remove process"
+        raise ProcessCleanupError(f"{failure}; PID {word_pid} {status}")
 
 
 class LibreOfficeConverter:
@@ -304,12 +454,7 @@ class ChainedDocxConverter:
             except Exception as error:
                 failures.append(f"{name}: {type(error).__name__}: {error}")
             finally:
-                try:
-                    shutil.rmtree(temporary_directory)
-                except Exception as error:
-                    reason = f"{name} cleanup: {type(error).__name__}: {error}"
-                    failures.append(reason)
-                    logger.warning(reason)
+                _remove_temporary_directory(temporary_directory)
 
             if published:
                 return name

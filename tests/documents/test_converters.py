@@ -12,6 +12,7 @@ from question_bank.documents.converters import (
     ChainedDocxConverter,
     ConversionError,
     LibreOfficeConverter,
+    ProcessCleanupError,
     WordComConverter,
     _word_com_worker,
 )
@@ -127,10 +128,9 @@ def test_chained_converter_preserves_existing_destination_and_cleans_temps(
     assert set(tmp_path.iterdir()) == before
 
 
-def test_chained_converter_continues_after_primary_cleanup_failure(
+def test_chained_converter_retries_primary_cleanup_and_leaves_no_residue(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     destination = tmp_path / "questions.pdf"
     real_rmtree = converters.shutil.rmtree
@@ -151,7 +151,30 @@ def test_chained_converter_continues_after_primary_cleanup_failure(
 
     assert result == "fallback"
     assert destination.exists()
-    assert "primary cleanup: PermissionError: candidate is locked" in caplog.text
+    assert calls == 3
+    assert not list(tmp_path.glob(".questions-*-*"))
+
+
+def test_chained_converter_raises_when_temporary_cleanup_keeps_failing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fallback = FakeConverter("pdf")
+    cleanup_paths: list[Path] = []
+
+    def locked_rmtree(path: Path, *args: object, **kwargs: object) -> None:
+        cleanup_paths.append(Path(path))
+        raise PermissionError("candidate is locked")
+
+    monkeypatch.setattr(converters.shutil, "rmtree", locked_rmtree)
+
+    with pytest.raises(ProcessCleanupError) as error:
+        ChainedDocxConverter(FakeConverter("false"), fallback).convert(
+            tmp_path / "questions.docx", tmp_path / "questions.pdf"
+        )
+
+    assert len(cleanup_paths) == 3
+    assert str(cleanup_paths[0]) in str(error.value)
+    assert fallback.calls == []
 
 
 def test_libreoffice_uses_unique_outdir_and_profile_not_shared_stale_pdf(
@@ -307,7 +330,9 @@ def test_libreoffice_returns_false_when_popen_cannot_start(
     )
 
 
-def test_word_converter_terminates_timed_out_process(tmp_path: Path) -> None:
+def test_word_converter_terminates_timed_out_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     events: list[object] = []
 
     class FakeQueue:
@@ -364,6 +389,9 @@ def test_word_converter_terminates_timed_out_process(tmp_path: Path) -> None:
         return subprocess.CompletedProcess(command, 0)
 
     converters.subprocess.run = taskkill  # type: ignore[assignment]
+    pid_states = iter([True] * 101 + [False])
+    monkeypatch.setattr(converters, "_windows_pid_exists", lambda pid: next(pid_states))
+    monkeypatch.setattr(converters.time, "sleep", lambda seconds: None)
     converter = WordComConverter(timeout=0.25, process_context=FakeContext())
     try:
         result = converter.convert(
@@ -434,6 +462,7 @@ def test_word_converter_rejects_failed_taskkill_when_word_pid_still_exists(
         lambda command, **kwargs: subprocess.CompletedProcess(command, 1),
     )
     monkeypatch.setattr(converters, "_windows_pid_exists", lambda pid: True, raising=False)
+    monkeypatch.setattr(converters.time, "sleep", lambda seconds: None)
 
     with pytest.raises(ConversionError, match="taskkill returned 1"):
         WordComConverter(timeout=0.01, process_context=FakeContext()).convert(
@@ -519,8 +548,8 @@ def test_word_worker_initializes_com_and_always_cleans_up(
             return FakeDocument()
 
     class FakeQueue:
-        def put(self, value: int) -> None:
-            events.append(("pid", value))
+        def put(self, value: object) -> None:
+            events.append(value)
 
     class FakeWord:
         Visible = True
@@ -544,6 +573,7 @@ def test_word_worker_initializes_com_and_always_cleans_up(
     monkeypatch.setitem(sys.modules, "win32process", win32process_module)
     monkeypatch.setitem(sys.modules, "win32com", win32com_module)
     monkeypatch.setitem(sys.modules, "win32com.client", client_module)
+    monkeypatch.setattr(converters, "_word_process_ids", lambda: set())
 
     _word_com_worker(str(source), str(destination), FakeQueue())
 
@@ -554,5 +584,191 @@ def test_word_worker_initializes_com_and_always_cleans_up(
         ("export", str(destination.resolve()), 17),
         ("close", False),
         "quit",
+        ("cleanup", None),
         "uninitialize",
     ]
+
+
+def test_word_worker_reports_cleanup_failure_instead_of_swallowing_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[object] = []
+
+    class FakeDocument:
+        def ExportAsFixedFormat(self, path: str, format_code: int) -> None:
+            write_pdf(Path(path))
+
+        def Close(self, save_changes: bool) -> None:
+            raise RuntimeError("close failed")
+
+    class FakeDocuments:
+        def Open(self, path: str, ReadOnly: bool) -> FakeDocument:
+            return FakeDocument()
+
+    class FakeWord:
+        Hwnd = 999
+        Visible = True
+        DisplayAlerts = 1
+        Documents = FakeDocuments()
+
+        def Quit(self) -> None:
+            events.append("quit")
+
+    class FakeQueue:
+        def put(self, value: object) -> None:
+            events.append(value)
+
+    pythoncom_module = types.ModuleType("pythoncom")
+    pythoncom_module.CoInitialize = lambda: None  # type: ignore[attr-defined]
+    pythoncom_module.CoUninitialize = lambda: None  # type: ignore[attr-defined]
+    client_module = types.ModuleType("win32com.client")
+    client_module.DispatchEx = lambda name: FakeWord()  # type: ignore[attr-defined]
+    win32process_module = types.ModuleType("win32process")
+    win32process_module.GetWindowThreadProcessId = lambda hwnd: (11, 2222)  # type: ignore[attr-defined]
+    win32com_module = types.ModuleType("win32com")
+    win32com_module.client = client_module  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pythoncom", pythoncom_module)
+    monkeypatch.setitem(sys.modules, "win32process", win32process_module)
+    monkeypatch.setitem(sys.modules, "win32com", win32com_module)
+    monkeypatch.setitem(sys.modules, "win32com.client", client_module)
+    monkeypatch.setattr(converters, "_word_process_ids", lambda: set())
+
+    with pytest.raises(ProcessCleanupError, match="close failed"):
+        _word_com_worker(
+            str(tmp_path / "input.docx"),
+            str(tmp_path / "output.pdf"),
+            FakeQueue(),
+        )
+
+    assert ("pid", 2222) in events
+    assert any(
+        isinstance(event, tuple)
+        and event[0] == "cleanup"
+        and "close failed" in str(event[1])
+        for event in events
+    )
+    assert "quit" in events
+
+
+def test_word_converter_rejects_worker_cleanup_failure_after_conversion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FakeQueue:
+        def __init__(self) -> None:
+            self.values = [("pid", 4321), ("cleanup", "Word close failed")]
+
+        def get_nowait(self) -> object:
+            if not self.values:
+                raise queue.Empty
+            return self.values.pop(0)
+
+        def close(self) -> None:
+            pass
+
+        def join_thread(self) -> None:
+            pass
+
+    class FakeProcess:
+        exitcode = 0
+        pid = 1234
+
+        def start(self) -> None:
+            pass
+
+        def join(self, timeout: float | None = None) -> None:
+            pass
+
+        def is_alive(self) -> bool:
+            return False
+
+        def close(self) -> None:
+            pass
+
+    class FakeContext:
+        def Queue(self) -> FakeQueue:
+            return FakeQueue()
+
+        def Process(self, **kwargs: object) -> FakeProcess:
+            return FakeProcess()
+
+    monkeypatch.setattr(converters, "_windows_pid_exists", lambda pid: False)
+
+    with pytest.raises(ProcessCleanupError, match="Word close failed"):
+        WordComConverter(process_context=FakeContext()).convert(
+            tmp_path / "input.docx", tmp_path / "output.pdf"
+        )
+
+
+@pytest.mark.parametrize(
+    ("taskkill_failure", "expected_error"),
+    [
+        (None, "required forced cleanup"),
+        ("Word cleanup taskkill returned 1 for PID 4321", "taskkill returned 1"),
+    ],
+)
+def test_word_converter_force_cleans_reported_word_pid_and_rejects_success(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    taskkill_failure: str | None,
+    expected_error: str,
+) -> None:
+    events: list[object] = []
+    pid_states = iter(
+        [True] * (112 if taskkill_failure is not None else 101)
+        + ([] if taskkill_failure is not None else [False])
+    )
+
+    class FakeQueue:
+        def __init__(self) -> None:
+            self.values = [("pid", 4321), ("cleanup", None)]
+
+        def get_nowait(self) -> object:
+            if not self.values:
+                raise queue.Empty
+            return self.values.pop(0)
+
+        def close(self) -> None:
+            pass
+
+        def join_thread(self) -> None:
+            pass
+
+    class FakeProcess:
+        exitcode = 0
+        pid = 1234
+
+        def start(self) -> None:
+            pass
+
+        def join(self, timeout: float | None = None) -> None:
+            pass
+
+        def is_alive(self) -> bool:
+            return False
+
+        def close(self) -> None:
+            pass
+
+    class FakeContext:
+        def Queue(self) -> FakeQueue:
+            return FakeQueue()
+
+        def Process(self, **kwargs: object) -> FakeProcess:
+            return FakeProcess()
+
+    monkeypatch.setattr(converters, "_windows_pid_exists", lambda pid: next(pid_states))
+    monkeypatch.setattr(converters.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        converters,
+        "_run_windows_taskkill",
+        lambda pid, label: events.append((pid, label)) or taskkill_failure,
+    )
+    destination = tmp_path / "output.pdf"
+    write_pdf(destination)
+
+    with pytest.raises(ProcessCleanupError, match=expected_error):
+        WordComConverter(process_context=FakeContext()).convert(
+            tmp_path / "input.docx", destination
+        )
+
+    assert events == [(4321, "Word cleanup")]

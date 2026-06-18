@@ -8,7 +8,7 @@ from question_bank.domain import QuestionDraft, TextBlock
 _CHINESE_NUMBER = "一二三四五六七八九十百千万"
 PREFIX = re.compile(
     rf"^\s*(?P<number>(?:[{_CHINESE_NUMBER}]+[、.．]\s*)?\d+"
-    rf"(?:[.、．](?:\s*[（(]\d+[）)])?|[（(]\d+[）)]))"
+    rf"(?:[.、．](?!\d)(?:\s*[（(]\d+[）)])?|[（(]\d+[）)]))(?!\d)"
 )
 SECTION_PREFIX = re.compile(
     rf"^\s*(?P<number>[{_CHINESE_NUMBER}]+)[、.．]\s*(?!\d)(?P<title>\S.*)$"

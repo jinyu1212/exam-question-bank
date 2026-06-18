@@ -96,3 +96,47 @@ def test_split_questions_consumes_spaced_composite_number(
     assert len(questions) == 1
     assert questions[0].original_number == original_number
     assert questions[0].normalized_number == normalized_number
+
+
+@pytest.mark.parametrize(
+    "body_text",
+    ["1.25 分钟后求速度", "版本 2.10.3 已发布", "日期 2025.6.18"],
+)
+def test_split_questions_keeps_decimal_version_and_date_in_question_body(
+    body_text: str,
+) -> None:
+    questions = split_questions(
+        [
+            TextBlock(1, 10, 10, 100, 20, "1.题干"),
+            TextBlock(1, 10, 30, 100, 40, body_text),
+        ]
+    )
+
+    assert len(questions) == 1
+    assert questions[0].normalized_number == "1"
+    assert questions[0].text == f"1.题干\n{body_text}"
+
+
+@pytest.mark.parametrize("text", ["1.25 分钟后", "2.10.3", "2025.6.18"])
+def test_split_questions_does_not_start_question_from_decimal_like_text(
+    text: str,
+) -> None:
+    assert split_questions([TextBlock(1, 10, 10, 100, 20, text)]) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_number"),
+    [
+        ("1.题干", "1"),
+        ("1. 题干", "1"),
+        ("1（2）题干", "1/2"),
+        ("一、3.（2）题干", "一/3/2"),
+    ],
+)
+def test_split_questions_preserves_supported_number_forms_without_spaces(
+    text: str, expected_number: str
+) -> None:
+    questions = split_questions([TextBlock(1, 10, 10, 100, 20, text)])
+
+    assert len(questions) == 1
+    assert questions[0].normalized_number == expected_number
