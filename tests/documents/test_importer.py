@@ -1,9 +1,11 @@
 import hashlib
+import multiprocessing
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 
+import fitz
 import pytest
 
 from question_bank.documents import importer as importer_module
@@ -11,6 +13,7 @@ from question_bank.documents.importer import (
     DocumentImporter,
     DocumentSourceError,
     ImportIntegrityError,
+    ImportLockTimeoutError,
     InvalidDocumentError,
     UnsupportedDocumentError,
 )
@@ -39,19 +42,67 @@ def assert_no_staging_files(paths: AppPaths) -> None:
     assert not staging.exists() or not any(staging.iterdir())
 
 
-def write_docx(path: Path, *, include_document: bool = True) -> None:
+def write_pdf(path: Path, text: str = "sample") -> bytes:
+    document = fitz.open()
+    try:
+        page = document.new_page()
+        page.insert_text((72, 72), text)
+        document.save(path)
+    finally:
+        document.close()
+    return path.read_bytes()
+
+
+def write_docx(
+    path: Path,
+    *,
+    include_document: bool = True,
+    malformed_xml: bool = False,
+) -> None:
     with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("[Content_Types].xml", "<Types />")
+        content_types = (
+            "<Types>"
+            if malformed_xml
+            else """<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="xml" ContentType="application/xml" />
+<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml" />
+</Types>"""
+        )
+        archive.writestr("[Content_Types].xml", content_types)
         if include_document:
-            archive.writestr("word/document.xml", "<document />")
+            archive.writestr(
+                "word/document.xml",
+                """<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body />
+</w:document>""",
+            )
+
+
+def process_import_worker(
+    root: str,
+    source: str,
+    start_event: object,
+    result_queue: object,
+) -> None:
+    try:
+        paths = AppPaths.create(Path(root))
+        database = Database(paths.database)
+        start_event.wait()  # type: ignore[attr-defined]
+        result = DocumentImporter(database, paths).import_file(
+            Path(source), DocumentRole.QUESTION
+        )
+        result_queue.put(  # type: ignore[attr-defined]
+            ("ok", result.document_id, str(result.stored_path))
+        )
+    except BaseException as error:
+        result_queue.put(("error", repr(error)))  # type: ignore[attr-defined]
 
 
 def test_import_file_copies_and_deduplicates_by_content_hash(
     tmp_path: Path,
 ) -> None:
-    content = b"%PDF-1.7 sample"
     source = tmp_path / "高数试卷.PDF"
-    source.write_bytes(content)
+    content = write_pdf(source)
     importer, _, paths = make_importer(tmp_path)
 
     first = importer.import_file(source, DocumentRole.QUESTION)
@@ -111,6 +162,20 @@ def test_import_file_accepts_a_structurally_valid_docx(tmp_path: Path) -> None:
     assert result.stored_path.read_bytes() == source.read_bytes()
 
 
+def test_import_file_rejects_docx_with_malformed_required_xml(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "损坏试卷.docx"
+    write_docx(source, malformed_xml=True)
+    importer, _, paths = make_importer(tmp_path)
+
+    with pytest.raises(InvalidDocumentError, match="XML"):
+        importer.import_file(source, DocumentRole.QUESTION)
+
+    assert formal_assets(paths) == []
+    assert_no_staging_files(paths)
+
+
 @pytest.mark.parametrize("extension", [".pdf", ".docx"])
 def test_import_file_rejects_disguised_or_damaged_documents(
     tmp_path: Path, extension: str
@@ -132,11 +197,25 @@ def test_import_file_rejects_disguised_or_damaged_documents(
     ) is None
 
 
+def test_import_file_rejects_truncated_pdf_with_a_valid_header(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "截断试卷.pdf"
+    source.write_bytes(b"%PDF-1.7\ntruncated")
+    importer, _, paths = make_importer(tmp_path)
+
+    with pytest.raises(InvalidDocumentError, match="PDF"):
+        importer.import_file(source, DocumentRole.QUESTION)
+
+    assert formal_assets(paths) == []
+    assert_no_staging_files(paths)
+
+
 def test_concurrent_imports_share_one_database_row_and_asset(
     tmp_path: Path,
 ) -> None:
     source = tmp_path / "并发试卷.pdf"
-    source.write_bytes(b"%PDF-1.7 concurrent")
+    write_pdf(source, "concurrent")
     importer, _, paths = make_importer(tmp_path)
     barrier = Barrier(8)
 
@@ -153,12 +232,59 @@ def test_concurrent_imports_share_one_database_row_and_asset(
     assert_no_staging_files(paths)
 
 
+def test_multiprocess_imports_share_one_database_row_and_asset(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "多进程试卷.pdf"
+    content = write_pdf(source, "multiprocess")
+    _, database, paths = make_importer(tmp_path)
+    context = multiprocessing.get_context("spawn")
+    start_event = context.Event()
+    result_queue = context.Queue()
+    processes = [
+        context.Process(
+            target=process_import_worker,
+            args=(str(paths.root), str(source), start_event, result_queue),
+        )
+        for _ in range(2)
+    ]
+    try:
+        for process in processes:
+            process.start()
+        start_event.set()
+        results = [result_queue.get(timeout=30) for _ in processes]
+        for process in processes:
+            process.join(timeout=30)
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join()
+        result_queue.close()
+
+    assert all(process.exitcode == 0 for process in processes)
+    assert all(result[0] == "ok" for result in results), results
+    assert len({result[1] for result in results}) == 1
+    connection = database.connect()
+    try:
+        row_count = connection.execute(
+            "SELECT COUNT(*) AS count FROM documents"
+        ).fetchone()["count"]
+    finally:
+        connection.close()
+    assert row_count == 1
+    assets = formal_assets(paths)
+    assert len(assets) == 1
+    assert assets[0].read_bytes() == content
+    assert_no_staging_files(paths)
+
+
 @pytest.mark.parametrize("damage", ["missing", "corrupt"])
 def test_duplicate_requires_an_intact_stored_asset(
     tmp_path: Path, damage: str
 ) -> None:
     source = tmp_path / "原始试卷.pdf"
-    source.write_bytes(b"%PDF-1.7 intact")
+    write_pdf(source, "intact")
     importer, _, paths = make_importer(tmp_path)
     first = importer.import_file(source, DocumentRole.QUESTION)
     if damage == "missing":
@@ -176,8 +302,7 @@ def test_existing_destination_with_wrong_hash_is_not_overwritten(
     tmp_path: Path,
 ) -> None:
     source = tmp_path / "碰撞试卷.pdf"
-    content = b"%PDF-1.7 expected"
-    source.write_bytes(content)
+    content = write_pdf(source, "expected")
     importer, _, paths = make_importer(tmp_path)
     content_hash = hashlib.sha256(content).hexdigest()
     destination = (
@@ -199,7 +324,7 @@ def test_database_failure_removes_only_the_asset_created_by_this_import(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = tmp_path / "写库失败.pdf"
-    source.write_bytes(b"%PDF-1.7 database failure")
+    write_pdf(source, "database failure")
     importer, database, paths = make_importer(tmp_path)
     content_hash = hashlib.sha256(source.read_bytes()).hexdigest()
 
@@ -221,8 +346,7 @@ def test_database_failure_does_not_remove_a_preexisting_valid_asset(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = tmp_path / "既有资产.pdf"
-    content = b"%PDF-1.7 preexisting"
-    source.write_bytes(content)
+    content = write_pdf(source, "preexisting")
     importer, database, paths = make_importer(tmp_path)
     content_hash = hashlib.sha256(content).hexdigest()
     destination = (
@@ -250,7 +374,7 @@ def test_copy_interruption_leaves_no_staging_asset_or_database_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = tmp_path / "复制中断.pdf"
-    source.write_bytes(b"%PDF-1.7 interrupted")
+    write_pdf(source, "interrupted")
     importer, database, paths = make_importer(tmp_path)
     content_hash = hashlib.sha256(source.read_bytes()).hexdigest()
 
@@ -266,3 +390,50 @@ def test_copy_interruption_leaves_no_staging_asset_or_database_row(
     assert formal_assets(paths) == []
     assert_no_staging_files(paths)
     assert database.find_document_id_by_hash(content_hash) is None
+
+
+def test_lock_timeout_raises_a_domain_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "锁超时.pdf"
+    write_pdf(source, "lock timeout")
+    importer, _, paths = make_importer(tmp_path)
+
+    def fail_acquire(*_: object, **__: object) -> None:
+        raise importer_module.FileLockTimeout(str(paths.root / ".import.lock"))
+
+    monkeypatch.setattr(importer._process_lock, "acquire", fail_acquire)
+
+    with pytest.raises(ImportLockTimeoutError, match="导入锁"):
+        importer.import_file(source, DocumentRole.QUESTION)
+
+    assert formal_assets(paths) == []
+    assert_no_staging_files(paths)
+
+
+def test_staging_cleanup_failure_does_not_mask_the_original_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "清理失败.pdf"
+    write_pdf(source, "cleanup failure")
+    importer, _, _ = make_importer(tmp_path)
+    original_unlink = Path.unlink
+
+    def fail_copy(*_: object, **__: object) -> None:
+        raise OSError("original copy failure")
+
+    def fail_staging_unlink(path: Path, *args: object, **kwargs: object) -> None:
+        if ".staging" in path.parts:
+            raise OSError("staging cleanup failure")
+        original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(importer_module.shutil, "copy2", fail_copy)
+    monkeypatch.setattr(Path, "unlink", fail_staging_unlink)
+
+    with pytest.raises(OSError, match="original copy failure") as caught:
+        importer.import_file(source, DocumentRole.QUESTION)
+
+    assert any(
+        "staging cleanup failure" in note
+        for note in getattr(caught.value, "__notes__", [])
+    )
