@@ -169,6 +169,62 @@ class Database:
                 ],
             )
 
+    def update_document_processing(
+        self,
+        document_id: int,
+        *,
+        status: ProcessingStatus,
+        normalized_pdf_path: Path | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        relative_normalized_path: str | None = None
+        if normalized_pdf_path is not None:
+            data_root = self.path.parent.resolve()
+            absolute_normalized_path = (
+                normalized_pdf_path.resolve()
+                if normalized_pdf_path.is_absolute()
+                else (data_root / normalized_pdf_path).resolve()
+            )
+            relative_normalized_path = str(
+                absolute_normalized_path.relative_to(data_root)
+            )
+
+        with self._connection() as connection:
+            connection.execute(
+                """
+                UPDATE documents
+                SET status = ?, normalized_pdf_path = ?, error_message = ?
+                WHERE id = ?
+                """,
+                (
+                    status.value,
+                    relative_normalized_path,
+                    error_message,
+                    document_id,
+                ),
+            )
+
+    def get_document_processing(
+        self, document_id: int
+    ) -> tuple[ProcessingStatus, Path | None, str | None]:
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT status, normalized_pdf_path, error_message
+                FROM documents
+                WHERE id = ?
+                """,
+                (document_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(document_id)
+        normalized_path = (
+            None
+            if row["normalized_pdf_path"] is None
+            else self.path.parent.resolve() / row["normalized_pdf_path"]
+        )
+        return ProcessingStatus(row["status"]), normalized_path, row["error_message"]
+
     def list_questions(self, document_id: int) -> list[QuestionDraft]:
         with self._connection() as connection:
             rows = connection.execute(
