@@ -1,3 +1,4 @@
+import queue
 import subprocess
 import sys
 import types
@@ -111,6 +112,33 @@ def test_chained_converter_preserves_existing_destination_and_cleans_temps(
     assert set(tmp_path.iterdir()) == before
 
 
+def test_chained_converter_continues_after_primary_cleanup_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    destination = tmp_path / "questions.pdf"
+    real_rmtree = converters.shutil.rmtree
+    calls = 0
+
+    def flaky_rmtree(path: Path, *args: object, **kwargs: object) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise PermissionError("candidate is locked")
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(converters.shutil, "rmtree", flaky_rmtree)
+
+    result = ChainedDocxConverter(
+        FakeConverter("false"), FakeConverter("pdf")
+    ).convert(tmp_path / "questions.docx", destination)
+
+    assert result == "fallback"
+    assert destination.exists()
+    assert "primary cleanup: PermissionError: candidate is locked" in caplog.text
+
+
 def test_libreoffice_uses_unique_outdir_and_profile_not_shared_stale_pdf(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -120,40 +148,100 @@ def test_libreoffice_uses_unique_outdir_and_profile_not_shared_stale_pdf(
     write_pdf(stale)
     command_seen: list[str] = []
     kwargs_seen: dict[str, object] = {}
+    closed_streams: list[str] = []
     monkeypatch.setattr(converters.shutil, "which", lambda executable: "soffice.exe")
 
-    def run(command: list[str], **kwargs: object) -> types.SimpleNamespace:
+    class FakeStream:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def close(self) -> None:
+            closed_streams.append(self.name)
+
+    class FakePopen:
+        pid = 2468
+        returncode = 0
+        stdout = FakeStream("stdout")
+        stderr = FakeStream("stderr")
+
+        def communicate(self, timeout: float) -> tuple[bytes, bytes]:
+            return b"", b""
+
+    def popen(command: list[str], **kwargs: object) -> FakePopen:
         command_seen.extend(command)
         kwargs_seen.update(kwargs)
-        return types.SimpleNamespace(returncode=0)
+        return FakePopen()
 
-    monkeypatch.setattr(converters.subprocess, "run", run)
+    monkeypatch.setattr(converters.subprocess, "Popen", popen)
 
     assert not LibreOfficeConverter().convert(source, destination)
     outdir = Path(command_seen[command_seen.index("--outdir") + 1])
     profile_argument = next(arg for arg in command_seen if arg.startswith("-env:"))
     assert outdir != destination.parent
     assert "UserInstallation=file:" in profile_argument
-    assert "text" not in kwargs_seen
-    assert kwargs_seen["capture_output"] is True
+    assert kwargs_seen == {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+    assert closed_streams == ["stdout", "stderr"]
     assert stale.exists()
 
 
-@pytest.mark.parametrize(
-    "failure",
-    [subprocess.TimeoutExpired("soffice", 120), OSError("cannot start")],
-)
-def test_libreoffice_returns_false_for_process_failures(
+def test_libreoffice_taskkills_timed_out_process_tree_and_closes_streams(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    failure: Exception,
+) -> None:
+    events: list[object] = []
+    monkeypatch.setattr(converters.shutil, "which", lambda executable: "soffice.exe")
+
+    class FakeStream:
+        def close(self) -> None:
+            events.append("close")
+
+    class FakePopen:
+        pid = 1357
+        returncode = None
+        stdout = FakeStream()
+        stderr = FakeStream()
+
+        def communicate(self, timeout: float) -> tuple[bytes, bytes]:
+            events.append(("communicate", timeout))
+            raise subprocess.TimeoutExpired("soffice", timeout)
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def terminate(self) -> None:
+            events.append("terminate")
+
+        def kill(self) -> None:
+            events.append("kill")
+
+        def wait(self, timeout: float) -> int:
+            events.append(("wait", timeout))
+            self.returncode = 1
+            return 1
+
+    monkeypatch.setattr(converters.subprocess, "Popen", lambda *a, **k: FakePopen())
+    monkeypatch.setattr(
+        converters.subprocess,
+        "run",
+        lambda command, **kwargs: events.append((command, kwargs)),
+    )
+
+    assert not LibreOfficeConverter().convert(
+        tmp_path / "input.docx", tmp_path / "candidate" / "input.pdf"
+    )
+    assert (["taskkill", "/PID", "1357", "/T", "/F"], {"capture_output": True, "check": False, "timeout": 30}) in events
+    assert events.count("close") == 2
+
+
+def test_libreoffice_returns_false_when_popen_cannot_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(converters.shutil, "which", lambda executable: "soffice.exe")
 
-    def run(*args: object, **kwargs: object) -> None:
-        raise failure
+    def popen(*args: object, **kwargs: object) -> None:
+        raise OSError("cannot start")
 
-    monkeypatch.setattr(converters.subprocess, "run", run)
+    monkeypatch.setattr(converters.subprocess, "Popen", popen)
 
     assert not LibreOfficeConverter().convert(
         tmp_path / "input.docx", tmp_path / "candidate" / "input.pdf"
@@ -163,8 +251,25 @@ def test_libreoffice_returns_false_for_process_failures(
 def test_word_converter_terminates_timed_out_process(tmp_path: Path) -> None:
     events: list[object] = []
 
+    class FakeQueue:
+        def __init__(self) -> None:
+            self.values = [4321]
+
+        def get_nowait(self) -> int:
+            if not self.values:
+                raise queue.Empty
+            return self.values.pop(0)
+
+        def close(self) -> None:
+            events.append("queue.close")
+
+        def join_thread(self) -> None:
+            events.append("queue.join_thread")
+
     class FakeProcess:
         exitcode = None
+        pid = 1234
+        alive = True
 
         def start(self) -> None:
             events.append("start")
@@ -173,27 +278,97 @@ def test_word_converter_terminates_timed_out_process(tmp_path: Path) -> None:
             events.append(("join", timeout))
 
         def is_alive(self) -> bool:
-            return True
+            return self.alive
 
         def terminate(self) -> None:
             events.append("terminate")
+            self.alive = False
 
         def kill(self) -> None:
             events.append("kill")
 
+        def close(self) -> None:
+            events.append("process.close")
+
     class FakeContext:
-        def Process(self, *, target: object, args: tuple[str, str]) -> FakeProcess:
+        def Queue(self) -> FakeQueue:
+            return FakeQueue()
+
+        def Process(self, *, target: object, args: tuple[object, ...]) -> FakeProcess:
             events.append((target, args))
             return FakeProcess()
 
+    original_run = converters.subprocess.run
+    converters.subprocess.run = lambda command, **kwargs: events.append(  # type: ignore[assignment]
+        (command, kwargs)
+    )
     converter = WordComConverter(timeout=0.25, process_context=FakeContext())
-    result = converter.convert(tmp_path / "input.docx", tmp_path / "out" / "output.pdf")
+    try:
+        result = converter.convert(
+            tmp_path / "input.docx", tmp_path / "out" / "output.pdf"
+        )
+    finally:
+        converters.subprocess.run = original_run
 
     assert not result
     assert "start" in events
-    assert ("join", 0.25) in events
     assert "terminate" in events
-    assert "kill" in events
+    assert (["taskkill", "/PID", "4321", "/T", "/F"], {"capture_output": True, "check": False, "timeout": 30}) in events
+    assert "process.close" in events
+    assert "queue.close" in events
+
+
+def test_word_converter_reports_cleanup_failure_when_process_survives_kill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+
+    class FakeQueue:
+        def get_nowait(self) -> int:
+            raise queue.Empty
+
+        def close(self) -> None:
+            pass
+
+        def join_thread(self) -> None:
+            pass
+
+    class FakeProcess:
+        exitcode = None
+        pid = 9876
+
+        def start(self) -> None:
+            pass
+
+        def join(self, timeout: float | None = None) -> None:
+            pass
+
+        def is_alive(self) -> bool:
+            return True
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+        def close(self) -> None:
+            events.append("close")
+
+    class FakeContext:
+        def Queue(self) -> FakeQueue:
+            return FakeQueue()
+
+        def Process(self, **kwargs: object) -> FakeProcess:
+            return FakeProcess()
+
+    monkeypatch.setattr(converters.subprocess, "run", lambda *a, **k: None)
+
+    with pytest.raises(ConversionError, match="still alive after kill"):
+        WordComConverter(timeout=0.01, process_context=FakeContext()).convert(
+            tmp_path / "input.docx", tmp_path / "output.pdf"
+        )
+    assert events == ["close"]
 
 
 def test_word_worker_initializes_com_and_always_cleans_up(
@@ -216,9 +391,14 @@ def test_word_worker_initializes_com_and_always_cleans_up(
             events.append(("open", path, ReadOnly))
             return FakeDocument()
 
+    class FakeQueue:
+        def put(self, value: int) -> None:
+            events.append(("pid", value))
+
     class FakeWord:
         Visible = True
         DisplayAlerts = 1
+        Hwnd = 999
         Documents = FakeDocuments()
 
         def Quit(self) -> None:
@@ -229,16 +409,20 @@ def test_word_worker_initializes_com_and_always_cleans_up(
     pythoncom_module.CoUninitialize = lambda: events.append("uninitialize")  # type: ignore[attr-defined]
     client_module = types.ModuleType("win32com.client")
     client_module.DispatchEx = lambda name: FakeWord()  # type: ignore[attr-defined]
+    win32process_module = types.ModuleType("win32process")
+    win32process_module.GetWindowThreadProcessId = lambda hwnd: (11, 2222)  # type: ignore[attr-defined]
     win32com_module = types.ModuleType("win32com")
     win32com_module.client = client_module  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "pythoncom", pythoncom_module)
+    monkeypatch.setitem(sys.modules, "win32process", win32process_module)
     monkeypatch.setitem(sys.modules, "win32com", win32com_module)
     monkeypatch.setitem(sys.modules, "win32com.client", client_module)
 
-    _word_com_worker(str(source), str(destination))
+    _word_com_worker(str(source), str(destination), FakeQueue())
 
     assert events == [
         "initialize",
+        ("pid", 2222),
         ("open", str(source.resolve()), True),
         ("export", str(destination.resolve()), 17),
         ("close", False),
