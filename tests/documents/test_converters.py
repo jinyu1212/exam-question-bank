@@ -680,6 +680,75 @@ def test_word_descendant_filter_excludes_preexisting_and_unrelated_word(
     assert converters._list_worker_descendant_word_pids(9876, {10}) == {20}
 
 
+def test_resolve_word_pid_rejects_concurrent_user_word_when_hwnd_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeWord:
+        @property
+        def Hwnd(self) -> int:
+            raise AttributeError("Hwnd unavailable")
+
+    monkeypatch.setattr(converters, "_word_process_ids", lambda: {10, 20})
+    monkeypatch.setattr(
+        converters,
+        "_list_worker_descendant_word_pids",
+        lambda worker_pid, excluded: set(),
+    )
+
+    with pytest.raises(ProcessCleanupError, match="proven.*worker descendant"):
+        converters._resolve_word_pid(FakeWord(), {10})
+
+
+def test_resolve_word_pid_accepts_only_proven_worker_descendant_without_hwnd(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeWord:
+        @property
+        def Hwnd(self) -> int:
+            raise AttributeError("Hwnd unavailable")
+
+    monkeypatch.setattr(
+        converters,
+        "_word_process_ids",
+        lambda: pytest.fail("PID difference fallback must not be used"),
+    )
+    monkeypatch.setattr(
+        converters,
+        "_list_worker_descendant_word_pids",
+        lambda worker_pid, excluded: {30},
+    )
+
+    assert converters._resolve_word_pid(FakeWord(), {10}) == 30
+
+
+def test_resolve_word_pid_uses_open_document_window_handle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeWord:
+        @property
+        def Hwnd(self) -> int:
+            raise AttributeError("Hwnd unavailable")
+
+    class FakeWindow:
+        Hwnd = 999
+
+    class FakeDocument:
+        ActiveWindow = FakeWindow()
+
+    monkeypatch.setattr(
+        converters,
+        "_list_worker_descendant_word_pids",
+        lambda worker_pid, excluded: pytest.fail(
+            "ancestor fallback must not run when document Hwnd is available"
+        ),
+    )
+    win32process_module = types.ModuleType("win32process")
+    win32process_module.GetWindowThreadProcessId = lambda hwnd: (11, 2222)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "win32process", win32process_module)
+
+    assert converters._resolve_word_pid(FakeWord(), {10}, FakeDocument()) == 2222
+
+
 def test_word_converter_lock_timeout_does_not_start_worker(tmp_path: Path) -> None:
     lock_path = tmp_path / "shared-word.lock"
     events: list[str] = []
@@ -756,8 +825,8 @@ def test_word_worker_initializes_com_and_always_cleans_up(
 
     assert events == [
         "initialize",
-        ("pid", 2222),
         ("open", str(source.resolve()), True),
+        ("pid", 2222),
         ("export", str(destination.resolve()), 17),
         ("close", False),
         "quit",

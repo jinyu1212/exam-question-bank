@@ -143,19 +143,33 @@ def _list_worker_descendant_word_pids(
     return owned_pids
 
 
-def _resolve_word_pid(word: Any, previous_process_ids: set[int]) -> int:
+def _resolve_word_pid(
+    word: Any, previous_process_ids: set[int], document: Any = None
+) -> int:
     import win32process
 
-    try:
-        _, pid = win32process.GetWindowThreadProcessId(word.Hwnd)
-        return pid
-    except AttributeError:
-        new_process_ids = _word_process_ids() - previous_process_ids
-        if len(new_process_ids) == 1:
-            return new_process_ids.pop()
-        raise ProcessCleanupError(
-            "Could not identify the Microsoft Word process created by DispatchEx"
-        )
+    document_window = (
+        getattr(document, "ActiveWindow", None) if document is not None else None
+    )
+    for owner in (word, document_window):
+        if owner is None:
+            continue
+        try:
+            _, pid = win32process.GetWindowThreadProcessId(owner.Hwnd)
+            return pid
+        except AttributeError:
+            continue
+
+    owned_process_ids = (
+        _list_worker_descendant_word_pids(os.getpid(), previous_process_ids)
+        - previous_process_ids
+    )
+    if len(owned_process_ids) == 1:
+        return owned_process_ids.pop()
+    raise ProcessCleanupError(
+        "Could not identify exactly one Microsoft Word process proven to be "
+        "a worker descendant after DispatchEx"
+    )
 
 
 def _word_com_worker(source: str, destination: str, pid_queue: Any) -> None:
@@ -171,11 +185,11 @@ def _word_com_worker(source: str, destination: str, pid_queue: Any) -> None:
         destination_path = Path(destination)
         destination_path.parent.mkdir(parents=True, exist_ok=True)
         word = win32com.client.DispatchEx("Word.Application")
-        word_pid = _resolve_word_pid(word, previous_word_process_ids)
-        pid_queue.put(("pid", word_pid))
         word.Visible = False
         word.DisplayAlerts = 0
         document = word.Documents.Open(str(Path(source).resolve()), ReadOnly=True)
+        word_pid = _resolve_word_pid(word, previous_word_process_ids, document)
+        pid_queue.put(("pid", word_pid))
         document.ExportAsFixedFormat(str(destination_path.resolve()), 17)
     finally:
         cleanup_failures: list[str] = []
